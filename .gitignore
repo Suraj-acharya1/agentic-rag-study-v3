@@ -1,0 +1,39 @@
+# Environment variables
+.env
+.env.*
+backend/.env
+frontend/.env.local
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+backend/.venv/
+.venv/
+venv/
+env/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Next.js / Node
+frontend/.next/
+.next/
+frontend/node_modules/
+node_modules/
+
+# Local RAG runtime data
+backend/data/
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
