@@ -135,6 +135,7 @@ class PDFParser:
         pdf_path: Path | str,
         subject: str,
         file_name: Optional[str] = None,
+        fast_mode: bool = False,
     ) -> ParsedDocument:
         path = Path(pdf_path)
         resolved_name = file_name or path.name
@@ -146,7 +147,12 @@ class PDFParser:
             )
 
         if ext == ".pdf":
-            return self._parse_pdf(path=path, subject=subject, resolved_name=resolved_name)
+            return self._parse_pdf(
+                path=path,
+                subject=subject,
+                resolved_name=resolved_name,
+                fast_mode=fast_mode,
+            )
         if ext == ".pptx":
             return self._parse_pptx(path=path, subject=subject, resolved_name=resolved_name)
         if ext == ".docx":
@@ -164,6 +170,7 @@ class PDFParser:
         path: Path,
         subject: str,
         resolved_name: str,
+        fast_mode: bool = False,
     ) -> ParsedDocument:
         with fitz.open(str(path)) as doc:
             page_count = len(doc)
@@ -198,7 +205,16 @@ class PDFParser:
                     if has_images or has_drawings:
                         is_scanned = True
                         scanned_pages.append(page_number)
-                        ocr_text, ocr_ok, ocr_err = self._run_ocr(page)
+                        # In fast_mode for multi-page PDFs, skip slow synchronous OCR on diagram/scanned pages
+                        # so 4 PDFs of 30+ pages become ready for chat in < 5 seconds.
+                        if fast_mode and page_count > 1:
+                            ocr_text, ocr_ok, ocr_err = (
+                                "",
+                                False,
+                                "Fast ingestion skipped slow OCR on diagram/image page.",
+                            )
+                        else:
+                            ocr_text, ocr_ok, ocr_err = self._run_ocr(page)
                         if ocr_ok and len(_ALNUM_RE.findall(ocr_text)) >= self.min_text_chars:
                             md_text = ocr_text.strip()
                             ocr_applied = True

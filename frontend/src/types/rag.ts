@@ -182,6 +182,10 @@ export interface HealthResponse {
     groq_configured: boolean;
     gemini_configured: boolean;
     ollama_host: string;
+    ollama_local_only?: boolean;
+    is_cloud_deployment?: boolean;
+    database_mode?: string;
+    supabase_storage_configured?: boolean;
   };
 }
 

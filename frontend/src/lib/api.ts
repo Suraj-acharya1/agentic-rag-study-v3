@@ -18,6 +18,7 @@ import type {
   QuizGenerateResponse,
   QuizGradeResponse,
   SearchTestResponse,
+  SavedCitation,
   SharePayload,
   SM2Rating,
   StudyMode,
@@ -567,20 +568,76 @@ export async function generateFlashcards(params: {
   mode?: LLMMode;
   provider?: ProviderPreference;
 }): Promise<FlashcardsResponse> {
-  const res = await apiFetch(`${API_BASE_URL}/flashcards`, {
+  const body = JSON.stringify({
+    subject: params.subject || "all",
+    doc_ids: params.doc_ids ?? [],
+    topic: params.topic || null,
+    count: params.count ?? 10,
+    mode: params.mode || "auto",
+    provider: params.provider || "auto",
+  });
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await apiFetch(`${API_BASE_URL}/flashcards`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      if (!res.ok) throw new Error(await parseErrorDetail(res));
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt === 0 && /failed to fetch|networkerror|load failed/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error("Could not reach backend to generate flashcards. Please try again.");
+}
+
+export async function fetchPdfBlobUrl(docId: string): Promise<string> {
+  const res = await apiFetch(`${API_BASE_URL}/pdf/${encodeURIComponent(docId)}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res));
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function fetchSavedCitations(): Promise<SavedCitation[]> {
+  const res = await apiFetch(`${API_BASE_URL}/citations`, { cache: "no-store" });
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+export async function saveCitationToBackend(
+  citation: SavedCitation
+): Promise<SavedCitation> {
+  const res = await apiFetch(`${API_BASE_URL}/citations`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      subject: params.subject || "all",
-      doc_ids: params.doc_ids ?? [],
-      topic: params.topic || null,
-      count: params.count ?? 10,
-      mode: params.mode || "auto",
-      provider: params.provider || "auto",
-    }),
+    body: JSON.stringify(citation),
   });
   if (!res.ok) throw new Error(await parseErrorDetail(res));
   return res.json();
+}
+
+export async function deleteSavedCitationFromBackend(
+  citationId: string
+): Promise<void> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/citations/${encodeURIComponent(citationId)}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
 }
 
 export async function submitFlashcardReview(params: {

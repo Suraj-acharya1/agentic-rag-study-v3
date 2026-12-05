@@ -210,20 +210,21 @@ def _load_scoped_passages(
             or "key concepts definitions theorems formulas exam topics"
         )
         merged: dict[str, HybridSearchResult] = {}
+        # Use instant BM25-first retrieval so large multi-PDF subjects never time out on cloud free tiers
         if doc_id_set:
             for did in doc_ids:
-                for hit in indexer.search(
+                for hit in indexer.search_bm25_only(
                     query=search_query,
                     subject=None,
                     doc_id=did,
-                    top_k=15,
+                    top_k=12,
                     user_id=user_id,
                 ):
                     existing = merged.get(hit.child_id)
                     if existing is None or hit.rrf_score > existing.rrf_score:
                         merged[hit.child_id] = hit
         else:
-            for hit in indexer.search(
+            for hit in indexer.search_bm25_only(
                 query=search_query,
                 subject=scoped_subject,
                 doc_id=None,
@@ -234,14 +235,65 @@ def _load_scoped_passages(
 
         candidates = sorted(
             merged.values(), key=lambda h: h.rrf_score, reverse=True
-        )[:15]
-        passages = reranker.rerank(
-            query=search_query,
-            candidates=candidates,
-            top_k=10,
-            max_candidates=15,
-            user_id=user_id,
-        )
+        )[:12]
+        if candidates:
+            passages = [
+                RerankedPassage(
+                    child_id=h.child_id,
+                    parent_id=h.parent_id,
+                    doc_id=h.doc_id,
+                    subject=h.subject,
+                    file_name=h.file_name,
+                    page_number=h.page_number,
+                    page_numbers=h.page_numbers,
+                    section_heading=h.heading,
+                    rerank_score=h.rrf_score,
+                    rrf_score=h.rrf_score,
+                    child_text=h.child_text,
+                    parent_text=h.parent_text,
+                )
+                for h in candidates
+            ]
+
+        # Fallback: if topic words had few/no exact BM25 matches, evenly sample parent chunks from scoped docs
+        if len(passages) < 3:
+            parents = []
+            if doc_id_set:
+                for did in doc_ids:
+                    if did in doc_id_set:
+                        parents.extend(
+                            sqlite_store.list_parent_chunks(doc_id=did, user_id=user_id)
+                        )
+            else:
+                parents = sqlite_store.list_parent_chunks(
+                    subject=scoped_subject, user_id=user_id
+                )
+            if parents:
+                step = max(1, len(parents) // 10)
+                sampled = parents[::step][:10]
+                seen_pids = {p.parent_id for p in passages}
+                total_chars = sum(len(p.parent_text) for p in passages)
+                for p in sampled:
+                    if p.parent_id in seen_pids or total_chars >= fast_full_doc_max_chars:
+                        continue
+                    text = p.content[: max(500, fast_full_doc_max_chars - total_chars)]
+                    total_chars += len(text)
+                    passages.append(
+                        RerankedPassage(
+                            child_id=p.parent_id,
+                            parent_id=p.parent_id,
+                            doc_id=p.doc_id,
+                            subject=p.subject,
+                            file_name=p.file_name,
+                            page_number=p.page_number,
+                            page_numbers=p.page_numbers,
+                            section_heading=p.heading,
+                            rerank_score=0.5,
+                            rrf_score=0.5,
+                            child_text=text,
+                            parent_text=text,
+                        )
+                    )
 
     return scoped_subject, passages
 
@@ -318,19 +370,22 @@ async def generate_flashcards_and_links(
         "and 3 to 6 topic_links across different pages/PDFs when available."
     )
 
-    res = await llm_router.acomplete(
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        tier="smart",
-        mode=mode,
-        temperature=0.2,
-        max_tokens=4096,
-        preferred_provider=provider,
-    )
-
-    parsed = _parse_json_payload(res.content) or {}
+    parsed: dict[str, Any] = {}
+    try:
+        res = await llm_router.acomplete(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            tier="smart",
+            mode=mode,
+            temperature=0.2,
+            max_tokens=3072,
+            preferred_provider=provider,
+        )
+        parsed = _parse_json_payload(res.content) or {}
+    except Exception as exc:
+        logger.warning("Flashcard LLM call fell back to deterministic extractor (%s)", exc)
     raw_cards = parsed.get("cards") if isinstance(parsed.get("cards"), list) else []
     raw_links = (
         parsed.get("topic_links") if isinstance(parsed.get("topic_links"), list) else []
@@ -378,6 +433,29 @@ async def generate_flashcards_and_links(
                 "difficulty": _normalize_difficulty(item.get("difficulty")),
             }
         )
+
+    if not cards and passages:
+        for idx in range(min(count, len(passages))):
+            src = passages[idx]
+            sentences = _split_sentences(src.parent_text)
+            answer_text = " ".join(sentences[:2]) if sentences else src.parent_text[:280].strip()
+            concept = src.section_heading or (topic or src.subject)
+            front = f"Explain {concept} ({src.file_name}, p. {src.page_number})."
+            digest = hashlib.md5(f"{src.doc_id}:{src.page_number}:{idx}".encode("utf-8")).hexdigest()[:10]
+            cards.append(
+                {
+                    "id": f"card-{digest}",
+                    "front": front,
+                    "back": answer_text[:450],
+                    "quick_notes": _normalize_quick_notes(
+                        None, front=front, back=answer_text, passage=src
+                    ),
+                    "doc_id": src.doc_id,
+                    "file_name": src.file_name,
+                    "page_number": src.page_number,
+                    "difficulty": "Medium",
+                }
+            )
 
     topic_links: list[dict[str, Any]] = []
     for item in raw_links[:8]:

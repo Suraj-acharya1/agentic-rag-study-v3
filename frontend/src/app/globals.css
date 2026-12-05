@@ -308,11 +308,15 @@ body {
     display: none !important;
   }
 
+  @page {
+    margin: 0.45in;
+  }
+
   .print-only-export {
     display: block !important;
     background: #ffffff !important;
     color: #111827 !important;
-    padding: 0.5in;
+    padding: 0.15in 0.2in;
     --bg-canvas: #ffffff;
     --bg-surface: #f8fafc;
     --bg-sidebar: #f1f5f9;
@@ -323,6 +327,18 @@ body {
     --text-muted: #4b5563;
     --border-subtle: #d1d5db;
     --accent-blue: #1d4ed8;
+  }
+
+  .print-only-export .print-message {
+    break-inside: auto !important;
+    page-break-inside: auto !important;
+  }
+
+  .print-only-export h1,
+  .print-only-export h2,
+  .print-only-export h3 {
+    break-after: avoid !important;
+    page-break-after: avoid !important;
   }
 
   .print-only-export .rag-prose {

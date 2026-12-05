@@ -75,7 +75,8 @@ export function WorkspaceModals({
             {activeModal === "library" && "Document Library"}
             {activeModal === "inspector" && "Hybrid Search Inspector"}
             {activeModal === "citations" && "Saved Citations"}
-            {activeModal === "customize" && "Customize & Provider Health"}
+            {activeModal === "customize" && "Customize Workspace"}
+            {activeModal === "settings" && "Settings & System Health"}
           </h2>
           <button
             type="button"
@@ -155,6 +156,11 @@ export function WorkspaceModals({
             <CustomizeView
               preferences={preferences}
               onUpdatePreferences={onUpdatePreferences}
+            />
+          )}
+
+          {activeModal === "settings" && (
+            <SettingsHealthView
               health={health}
               onRefreshHealth={onRefreshHealth}
             />
@@ -196,17 +202,27 @@ function PdfLibraryView({
     }
   }, [activeSubject]);
 
+  const [creatingNewSubject, setCreatingNewSubject] = useState(false);
+  const [newSubjectDraft, setNewSubjectDraft] = useState("");
+  const allSubjectOptions = Array.from(
+    new Set(["General", ...subjects, ...(activeSubject ? [activeSubject] : [])])
+  ).sort((a, b) => a.localeCompare(b));
+
   const handleFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setError(null);
     setUploadCount(files.length);
     setBusy(true);
     try {
-      const targetSubject =
-        (activeSubject && activeSubject.trim()) ||
-        subject.trim() ||
-        "General";
-      await onUploadFiles(files, targetSubject);
+      const chosen = creatingNewSubject
+        ? newSubjectDraft.trim() || "General"
+        : subject.trim() || "General";
+      await onUploadFiles(files, chosen);
+      if (creatingNewSubject && newSubjectDraft.trim()) {
+        setSubject(newSubjectDraft.trim());
+        setCreatingNewSubject(false);
+        setNewSubjectDraft("");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Upload failed");
     } finally {
@@ -220,15 +236,47 @@ function PdfLibraryView({
       <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
         <div className="flex-1">
           <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-            Subject Folder
+            Destination Subject Folder
           </label>
-          <input
-            type="text"
-            value={subject}
-            onChange={(e) => setSubject(e.target.value)}
-            placeholder="e.g. SEPM, TOC, Unix"
-            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-blue)] focus:outline-none"
-          />
+          {!creatingNewSubject ? (
+            <select
+              value={allSubjectOptions.includes(subject) ? subject : "General"}
+              onChange={(e) => {
+                if (e.target.value === "__NEW__") {
+                  setCreatingNewSubject(true);
+                  setNewSubjectDraft("");
+                } else {
+                  setSubject(e.target.value);
+                }
+              }}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-blue)] focus:outline-none"
+            >
+              {allSubjectOptions.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+              <option value="__NEW__">+ Create new subject…</option>
+            </select>
+          ) : (
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newSubjectDraft}
+                onChange={(e) => setNewSubjectDraft(e.target.value)}
+                placeholder="Type new subject name (e.g. SEPM, TOC, Unix)"
+                autoFocus
+                className="flex-1 rounded-xl border border-[var(--accent-blue)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setCreatingNewSubject(false)}
+                className="rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -557,11 +605,129 @@ function SavedCitationsView({
 function CustomizeView({
   preferences,
   onUpdatePreferences,
-  health,
-  onRefreshHealth,
 }: {
   preferences: UserPreferences;
   onUpdatePreferences: (patch: Partial<UserPreferences>) => void;
+}) {
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-3.5">
+        <div>
+          <p className="text-sm font-medium text-[var(--text-primary)]">Theme</p>
+          <p className="text-xs text-[var(--text-muted)]">
+            Switch between obsidian dark mode and clean light mode
+          </p>
+        </div>
+        <div className="inline-flex rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => onUpdatePreferences({ theme: "dark" })}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 cursor-pointer ${
+              preferences.theme === "dark"
+                ? "bg-[var(--accent-blue)] text-white"
+                : "text-[var(--text-muted)]"
+            }`}
+          >
+            <Moon className="h-3.5 w-3.5" />
+            <span>Dark</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onUpdatePreferences({ theme: "light" })}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 cursor-pointer ${
+              preferences.theme === "light"
+                ? "bg-[var(--accent-blue)] text-white"
+                : "text-[var(--text-muted)]"
+            }`}
+          >
+            <Sun className="h-3.5 w-3.5" />
+            <span>Light</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-3.5">
+        <div>
+          <p className="text-sm font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+            <Sparkles className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
+            <span>Reduced 3D Effects (Low-Power Mode)</span>
+          </p>
+          <p className="text-xs text-[var(--text-muted)]">
+            Disable heavy 3D animations on battery or lower-power devices
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() =>
+            onUpdatePreferences({ lowPower3D: !preferences.lowPower3D })
+          }
+          className={`rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors ${
+            preferences.lowPower3D
+              ? "border-[var(--accent-blue)] bg-[var(--accent-blue)]/15 text-[var(--accent-blue)]"
+              : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
+          }`}
+        >
+          {preferences.lowPower3D ? "Low-Power On" : "Full 3D (60fps)"}
+        </button>
+      </div>
+
+      <div className="flex items-center justify-between rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-3.5">
+        <div>
+          <p className="text-sm font-medium text-[var(--text-primary)]">
+            Strict Grounding
+          </p>
+          <p className="text-xs text-[var(--text-muted)]">
+            Only answer from your uploaded study PDFs without external knowledge
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() =>
+            onUpdatePreferences({
+              strictGrounding: !preferences.strictGrounding,
+            })
+          }
+          className={`rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors ${
+            preferences.strictGrounding
+              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+              : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
+          }`}
+        >
+          {preferences.strictGrounding ? "Strict On" : "Flexible"}
+        </button>
+      </div>
+
+      <div className="flex items-center justify-between rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-3.5">
+        <div>
+          <p className="text-sm font-medium text-[var(--text-primary)]">
+            Show Agent Reasoning Steps
+          </p>
+          <p className="text-xs text-[var(--text-muted)]">
+            Display live CRAG retrieval, grading, and citation steps in chat
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() =>
+            onUpdatePreferences({ showReasoning: !preferences.showReasoning })
+          }
+          className={`rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors ${
+            preferences.showReasoning
+              ? "border-[var(--accent-blue)] bg-[var(--accent-blue)]/15 text-[var(--accent-blue)]"
+              : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
+          }`}
+        >
+          {preferences.showReasoning ? "Visible" : "Hidden"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SettingsHealthView({
+  health,
+  onRefreshHealth,
+}: {
   health: HealthResponse | null;
   onRefreshHealth: () => Promise<void>;
 }) {
@@ -576,85 +742,26 @@ function CustomizeView({
     }
   };
 
+  const isCloud = Boolean(health?.providers.is_cloud_deployment);
+  const ollamaLocalOnly = Boolean(health?.providers.ollama_local_only);
+  const dbMode =
+    health?.providers.database_mode === "supabase_postgres"
+      ? "Supabase Postgres"
+      : "Local SQLite";
+  const storageMode = health?.providers.supabase_storage_configured
+    ? "Supabase Storage"
+    : "Local Ephemeral Disk";
+
   return (
-    <div className="space-y-5">
-      {/* Appearance */}
-      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <p className="text-sm font-medium text-[var(--text-primary)]">
-              Theme
-            </p>
-            <p className="text-xs text-[var(--text-muted)]">
-              Switch between Gemini obsidian dark mode and light mode
-            </p>
-          </div>
-          <div className="flex rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
-            <button
-              type="button"
-              onClick={() => onUpdatePreferences({ theme: "dark" })}
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                preferences.theme === "dark"
-                  ? "bg-[#3B82F6] text-white"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <Moon className="h-3.5 w-3.5" />
-              <span>Dark</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onUpdatePreferences({ theme: "light" })}
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                preferences.theme === "light"
-                  ? "bg-[#3B82F6] text-white"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <Sun className="h-3.5 w-3.5" />
-              <span>Light</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Low-Power 3D Mode */}
-      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-4">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <p className="text-sm font-medium text-[var(--text-primary)] flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
-              <span>Reduced 3D Effects (Low-Power Mode)</span>
-            </p>
-            <p className="text-xs text-[var(--text-muted)]">
-              Automatically enabled on low-core devices or prefers-reduced-motion
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() =>
-              onUpdatePreferences({ lowPower3D: !preferences.lowPower3D })
-            }
-            className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
-              preferences.lowPower3D
-                ? "border-[var(--accent-blue)] bg-[var(--accent-blue)] text-white"
-                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            {preferences.lowPower3D ? "Low-Power On" : "Full 3D (60fps)"}
-          </button>
-        </div>
-      </div>
-
-      {/* Live Backend Provider Health */}
+    <div className="space-y-4">
       <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-4 space-y-3">
         <div className="flex items-center justify-between">
           <div>
             <p className="text-sm font-medium text-[var(--text-primary)]">
-              Backend & Provider Health
+              Backend, Database &amp; Provider Health
             </p>
             <p className="text-xs text-[var(--text-muted)]">
-              Live status from GET /health
+              Live diagnostics from GET /health
             </p>
           </div>
           <button
@@ -672,55 +779,64 @@ function CustomizeView({
 
         {!health ? (
           <p className="text-xs text-rose-400">
-            Could not reach FastAPI backend. Ensure uvicorn is running on{" "}
-            {process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}.
+            Could not reach FastAPI backend. Ensure your backend server is online.
           </p>
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
-            <StatusTile label="Status" value={health.status.toUpperCase()} ok />
-            <StatusTile
-              label="Documents"
-              value={String(health.documents_count)}
-              ok
-            />
-            <StatusTile
-              label="Child Chunks"
-              value={String(health.child_chunks_count)}
-              ok
-            />
-            <StatusTile
-              label="Qdrant Index"
-              value={health.qdrant_ready ? "Ready" : "Empty"}
-              ok={health.qdrant_ready}
-            />
-            <StatusTile
-              label="Groq API"
-              value={health.providers.groq_configured ? "Configured" : "Not set"}
-              ok={health.providers.groq_configured}
-            />
-            <StatusTile
-              label="Gemini API"
-              value={health.providers.gemini_configured ? "Configured" : "Not set"}
-              ok={health.providers.gemini_configured}
-            />
-            <StatusTile
-              label="Embeddings"
-              value={health.embedding_model}
-              ok
-            />
-            <StatusTile
-              label="Reranker"
-              value={
-                health.enable_reranker ? health.reranker_model : "Disabled"
-              }
-              ok={health.enable_reranker}
-            />
-            <StatusTile
-              label="Ollama Host"
-              value={health.providers.ollama_host}
-              ok
-            />
-          </div>
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+              <StatusTile label="Status" value={health.status.toUpperCase()} ok />
+              <StatusTile
+                label="Database"
+                value={dbMode}
+                ok={health.providers.database_mode === "supabase_postgres"}
+              />
+              <StatusTile
+                label="PDF Storage"
+                value={storageMode}
+                ok={Boolean(health.providers.supabase_storage_configured)}
+              />
+              <StatusTile
+                label="Documents"
+                value={String(health.documents_count)}
+                ok
+              />
+              <StatusTile
+                label="Child Chunks"
+                value={String(health.child_chunks_count)}
+                ok
+              />
+              <StatusTile
+                label="Qdrant Index"
+                value={health.qdrant_ready ? "Ready" : "Empty"}
+                ok={health.qdrant_ready}
+              />
+              <StatusTile
+                label="Groq API"
+                value={health.providers.groq_configured ? "Configured" : "Not set"}
+                ok={health.providers.groq_configured}
+              />
+              <StatusTile
+                label="Gemini API"
+                value={health.providers.gemini_configured ? "Configured" : "Not set"}
+                ok={health.providers.gemini_configured}
+              />
+              <StatusTile
+                label="Ollama"
+                value={
+                  isCloud && ollamaLocalOnly
+                    ? "Local Mode Only"
+                    : health.providers.ollama_host
+                }
+                ok={!isCloud}
+              />
+            </div>
+            {isCloud && ollamaLocalOnly && (
+              <p className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200/90">
+                Note: Ollama ({health.providers.ollama_host}) runs only on your local
+                laptop. Cloud deployments use Groq &amp; Gemini automatically.
+              </p>
+            )}
+          </>
         )}
       </div>
     </div>

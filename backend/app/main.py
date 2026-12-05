@@ -326,6 +326,23 @@ class RenameSubjectResponse(BaseModel):
     updated_documents: int
 
 
+
+class SavedCitationRequest(BaseModel):
+    id: Optional[str] = None
+    doc_id: str
+    file_name: str
+    subject: str = "General"
+    page_number: int = 1
+    page_numbers: List[int] = Field(default_factory=list)
+    section_heading: str = ""
+    parent_id: str = ""
+    child_id: str = ""
+    source_id: int = 1
+    rerank_score: float = 0.0
+    snippet: str = ""
+    query: str = ""
+    saved_at: Optional[str] = None
+
 class HealthResponse(BaseModel):
     status: str
     documents_count: int
@@ -517,6 +534,11 @@ def create_app(
         app.state.settings = cfg
         app.state.jwt_secret = jwt_secret
         app.state.store = sqlite_store
+        app.state.supabase_storage = SupabaseStorageClient(
+            supabase_url=cfg.supabase_url,
+            service_role_key=cfg.supabase_service_role_key,
+            bucket=cfg.supabase_storage_bucket,
+        )
         app.state.qdrant_user_store = (
             QdrantUserStore(indexer.client)
             if cfg.qdrant_mode.strip().lower() == "cloud"
@@ -530,7 +552,7 @@ def create_app(
         app.state.agent_graph = agent_graph
         app.state.upload_jobs: Dict[str, Dict[str, Any]] = {}
         app.state.upload_subscribers: Dict[str, List[asyncio.Queue[Optional[Dict[str, Any]]]]] = {}
-        app.state.upload_semaphore = asyncio.Semaphore(2)
+        app.state.upload_semaphore = asyncio.Semaphore(6)
         app.state.upload_tasks: set[asyncio.Task[Any]] = set()
 
         warmup_task: Optional[asyncio.Task[Any]] = None
@@ -968,11 +990,7 @@ def create_app(
 
         if on_stage:
             on_stage("parsing", "Extracting pages & text…", 20, False, False)
-        parsed = pdf_parser.parse(
-            pdf_path=file_path,
-            subject=clean_subject,
-            file_name=original_name,
-        )
+        parsed = pdf_parser.parse(pdf_path=file_path, subject=clean_subject, file_name=original_name, fast_mode=True)
         if on_stage:
             on_stage("chunking", f"Saving {parsed.page_count} page(s) to SQLite…", 40, False, False)
         chunked = chunker.chunk_pages(
@@ -1166,6 +1184,25 @@ def create_app(
         # Stage 2 runs non-blocking with strict try/except/finally so UI "Indexing..." never hangs
         stage2_ok = False
         stage2_err: Optional[str] = None
+        # Persist raw file to Supabase Storage in background (non-blocking)
+        sb_storage: SupabaseStorageClient = app.state.supabase_storage
+        if sb_storage.enabled and file_path.exists():
+            try:
+                raw_bytes = await asyncio.to_thread(file_path.read_bytes)
+                ext_mime = MIME_BY_EXTENSION.get(file_path.suffix.lower(), "application/octet-stream")
+                storage_obj = await asyncio.to_thread(
+                    sb_storage.upload_bytes,
+                    user_id=user_id,
+                    doc_id=doc_id,
+                    file_name=original_name,
+                    data=raw_bytes,
+                    content_type=ext_mime,
+                )
+                if storage_obj:
+                    store.update_document_storage_path(doc_id, storage_obj, user_id=user_id)
+            except Exception as sb_exc:
+                logger.warning("Background Supabase Storage upload skipped for %s: %s", doc_id, sb_exc)
+
         try:
             await asyncio.to_thread(
                 _ingest_stage2_vectors,
@@ -1458,6 +1495,9 @@ def create_app(
         for doc in docs:
             indexer.delete_document(doc.doc_id, user_id=user.user_id)
             store.delete_document(doc.doc_id, user_id=user.user_id)
+            sb_storage: SupabaseStorageClient = app.state.supabase_storage
+            if sb_storage.enabled and doc.storage_path:
+                sb_storage.delete_object(doc.storage_path)
             p = Path(doc.file_path)
             if p.exists():
                 p.unlink(missing_ok=True)
@@ -1513,10 +1553,12 @@ def create_app(
         user: AuthUser = Depends(get_current_user),
     ) -> SearchTestResponse:
         indexer: HybridIndexer = app.state.indexer
+        clean_subj = (payload.subject or "").strip()
+        norm_subj = None if not clean_subj or clean_subj.lower() == "all" else clean_subj
         hits = indexer.search(
             query=payload.query,
-            subject=payload.subject,
-            doc_id=payload.doc_id,
+            subject=norm_subj,
+            doc_id=payload.doc_id or None,
             top_k=payload.top_k,
             user_id=user.user_id,
         )
@@ -1557,7 +1599,19 @@ def create_app(
 
         file_path = Path(doc.file_path)
         if not file_path.exists():
-            raise HTTPException(status_code=404, detail="Stored document file not found.")
+            sb_storage: SupabaseStorageClient = app.state.supabase_storage
+            storage_key = doc.storage_path or sb_storage.build_object_path(
+                user.user_id, doc.doc_id, doc.file_name
+            )
+            restored = sb_storage.download_bytes(storage_key) if sb_storage.enabled else None
+            if restored:
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                file_path.write_bytes(restored)
+            else:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Stored document file not found on disk. Switch to Text View or configure Supabase Storage.",
+                )
 
         ext = Path(doc.file_name).suffix.lower() or file_path.suffix.lower()
         media_type = MIME_BY_EXTENSION.get(ext, "application/octet-stream")
@@ -1623,6 +1677,9 @@ def create_app(
         indexer.delete_document(doc_id, user_id=user.user_id)
         store.delete_document(doc_id, user_id=user.user_id)
 
+        sb_storage: SupabaseStorageClient = app.state.supabase_storage
+        if sb_storage.enabled and doc.storage_path:
+            sb_storage.delete_object(doc.storage_path)
         pdf_path = Path(doc.file_path)
         if pdf_path.exists():
             pdf_path.unlink(missing_ok=True)
@@ -2016,6 +2073,48 @@ def create_app(
             **summary,
         }
 
+
+    @app.get("/citations")
+    async def list_saved_citations(
+        user: AuthUser = Depends(get_current_user),
+    ) -> List[Dict[str, Any]]:
+        store: SQLiteStore = app.state.store
+        return store.list_saved_citations(user.user_id)
+
+    @app.post("/citations")
+    async def save_citation(
+        payload: SavedCitationRequest,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        cid = (payload.id or "").strip() or str(uuid.uuid4())
+        return store.upsert_saved_citation(
+            user_id=user.user_id,
+            citation_id=cid,
+            doc_id=payload.doc_id,
+            file_name=payload.file_name,
+            subject=payload.subject,
+            page_number=payload.page_number,
+            page_numbers=payload.page_numbers,
+            section_heading=payload.section_heading,
+            parent_id=payload.parent_id,
+            child_id=payload.child_id,
+            source_id=payload.source_id,
+            rerank_score=payload.rerank_score,
+            snippet=payload.snippet,
+            query=payload.query,
+            saved_at=payload.saved_at,
+        )
+
+    @app.delete("/citations/{citation_id}")
+    async def remove_saved_citation(
+        citation_id: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        deleted = store.delete_saved_citation(citation_id, user.user_id)
+        return {"status": "deleted" if deleted else "not_found", "id": citation_id}
+
     @app.get("/health", response_model=HealthResponse)
     async def health_check() -> HealthResponse:
         store: SQLiteStore = app.state.store
@@ -2039,6 +2138,17 @@ def create_app(
                 "groq_configured": _is_configured_key(cfg_state.groq_api_key),
                 "gemini_configured": _is_configured_key(cfg_state.gemini_api_key),
                 "ollama_host": cfg_state.ollama_host,
+                "ollama_local_only": bool(
+                    os.getenv("RENDER")
+                    or os.getenv("RAILWAY_ENVIRONMENT")
+                    or "localhost" in (cfg_state.ollama_host or "")
+                    or "127.0.0.1" in (cfg_state.ollama_host or "")
+                ),
+                "is_cloud_deployment": bool(
+                    os.getenv("RENDER") or os.getenv("RAILWAY_ENVIRONMENT")
+                ),
+                "database_mode": "supabase_postgres" if store.is_postgres else "sqlite",
+                "supabase_storage_configured": bool(app.state.supabase_storage.enabled),
             },
         )
 

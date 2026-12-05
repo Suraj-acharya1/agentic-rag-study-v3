@@ -676,7 +676,7 @@ export function Sidebar({
         <div className="flex items-center justify-between">
           <button
             type="button"
-            onClick={() => onOpenModal("customize")}
+            onClick={() => onOpenModal("settings")}
             className="flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
           >
             <span
@@ -693,7 +693,7 @@ export function Sidebar({
 
           <button
             type="button"
-            onClick={() => onOpenModal("customize")}
+            onClick={() => onOpenModal("settings")}
             title="Settings & Provider Status"
             className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
           >

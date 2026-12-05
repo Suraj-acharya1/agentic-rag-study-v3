@@ -328,6 +328,19 @@ function SourcesCollapseBar({
   );
 }
 
+const ROTATING_GREETINGS = [
+  "What shall we think through?",
+  "Which concept should we unpack today?",
+  "Ready to master a new module?",
+  "What are we studying today?",
+  "Drop a PDF or ask a tough exam question.",
+  "Let’s turn your notes into clarity.",
+  "Which topic needs a deep dive?",
+  "What would you like to revise next?",
+  "Let’s break down something complex.",
+  "Where should we start today?",
+];
+
 export function ChatWorkspace({
   sidebarCollapsed,
   onExpandSidebar,
@@ -365,6 +378,17 @@ export function ChatWorkspace({
   onFeedback,
   toast,
 }: ChatWorkspaceProps) {
+  const [greetingIndex, setGreetingIndex] = useState<number>(() =>
+    Math.floor(Math.random() * ROTATING_GREETINGS.length)
+  );
+  useEffect(() => {
+    if (messages.length === 0) {
+      setGreetingIndex((prev) => {
+        const next = Math.floor(Math.random() * ROTATING_GREETINGS.length);
+        return next === prev ? (prev + 1) % ROTATING_GREETINGS.length : next;
+      });
+    }
+  }, [messages.length, activeSubject]);
   const bottomRef = useRef<HTMLDivElement>(null);
   const shareMenuRef = useRef<HTMLDivElement>(null);
   const [shareOpen, setShareOpen] = useState(false);
@@ -609,7 +633,7 @@ export function ChatWorkspace({
               />
             </div>
             <h1 className="font-serif-display text-3xl sm:text-4xl font-normal tracking-tight text-[var(--text-primary)]">
-              Where should we start?
+              {ROTATING_GREETINGS[greetingIndex]}
             </h1>
           </div>
 

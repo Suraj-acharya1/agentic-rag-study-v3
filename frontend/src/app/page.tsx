@@ -18,6 +18,9 @@ import {
   createSubjectFolder,
   deleteConversationApi,
   deleteDocument,
+  deleteSavedCitationFromBackend,
+  fetchSavedCitations,
+  saveCitationToBackend,
   deleteSubjectFolder,
   enqueueUpload,
   fetchConversations,
@@ -506,20 +509,44 @@ export default function HomePage() {
   };
 
   const handleShareSubject = async (subject: string) => {
-    const matchingDocs = documents.filter((d) => d.subject === subject);
-    const lines = [
-      `Subject: ${subject}`,
+    const matchingDocs = documents.filter(
+      (d) => d.subject.toLowerCase() === subject.toLowerCase()
+    );
+    const summaryContent =
       matchingDocs.length === 0
-        ? "No documents indexed yet."
-        : matchingDocs
-            .map((d) => `- ${d.file_name} (${d.page_count} pages)`)
-            .join("\n"),
+        ? `No documents indexed in **${subject}** yet.`
+        : `### Indexed Study Materials in ${subject}\n\n` +
+          matchingDocs
+            .map((d) => `- **${d.file_name}** (${d.page_count} pages)`)
+            .join("\n");
+    const subjectChats = chats
+      .filter((c) => (c.subject || "").toLowerCase() === subject.toLowerCase())
+      .slice(0, 3);
+    const shareMessages: ChatMessage[] = [
+      {
+        id: createId(),
+        role: "assistant",
+        content: summaryContent,
+        created_at: new Date().toISOString(),
+      },
+      ...subjectChats.flatMap((c) => c.messages.slice(0, 4)),
     ];
+    let shareUrl = "";
     try {
-      await navigator.clipboard.writeText(lines.join("\n"));
-      showToast(`Copied ${subject} summary`, "info");
+      const saved = await createShare({
+        title: `${subject} — Study Subject`,
+        subject,
+        messages: shareMessages,
+      });
+      shareUrl = `${window.location.origin}${window.location.pathname}?share=${encodeURIComponent(saved.share_id)}`;
     } catch {
-      showToast("Could not access clipboard", "error");
+      shareUrl = `Subject: ${subject} (${matchingDocs.length} doc(s))`;
+    }
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      showToast(`Copied shareable link for ${subject}`, "success");
+    } catch {
+      showToast(`Share link ready: ${shareUrl}`, "info");
     }
   };
 
@@ -559,8 +586,8 @@ export default function HomePage() {
       if (fileArray.length === 0) return;
 
       const effectiveSubject =
-        (activeSubject && activeSubject.trim()) ||
         (requestedSubject && requestedSubject.trim()) ||
+        (activeSubject && activeSubject.trim()) ||
         "General";
 
       if (!customSubjects.includes(effectiveSubject)) {
@@ -753,12 +780,20 @@ export default function HomePage() {
   }, [authUser, activeSubject, handleUploadFiles]);
 
   const handleDeleteDocument = async (docId: string) => {
-    await deleteDocument(docId);
-    setAttachedDocs((prev) => prev.filter((d) => d.doc_id !== docId));
-    if (activePdfTarget?.doc_id === docId) {
-      setActivePdfTarget(null);
+    try {
+      await deleteDocument(docId);
+      setAttachedDocs((prev) => prev.filter((d) => d.doc_id !== docId));
+      if (activePdfTarget?.doc_id === docId) {
+        setActivePdfTarget(null);
+      }
+      await refreshBackendData();
+      showToast("Document deleted", "success");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to delete document",
+        "error"
+      );
     }
-    await refreshBackendData();
   };
 
   const handleOpenCitation = (cit: CitationItem) => {
@@ -774,23 +809,24 @@ export default function HomePage() {
 
   const handleToggleBookmark = (cit: CitationItem, query?: string) => {
     const key = `${cit.doc_id}:${cit.page_number}:${cit.child_id}`;
-    setSavedCitations((prev) => {
-      const exists = prev.some(
-        (item) => `${item.doc_id}:${item.page_number}:${item.child_id}` === key
-      );
-      if (exists) {
-        return prev.filter(
-          (item) => `${item.doc_id}:${item.page_number}:${item.child_id}` !== key
-        );
-      }
-      const next: SavedCitation = {
-        ...cit,
-        id: createId(),
-        saved_at: new Date().toISOString(),
-        query,
-      };
-      return [next, ...prev];
-    });
+    const existing = savedCitations.find(
+      (item) => `${item.doc_id}:${item.page_number}:${item.child_id}` === key
+    );
+    if (existing) {
+      setSavedCitations((prev) => prev.filter((item) => item.id !== existing.id));
+      void deleteSavedCitationFromBackend(existing.id).catch(() => undefined);
+      showToast("Removed from Saved Citations", "info");
+      return;
+    }
+    const next: SavedCitation = {
+      ...cit,
+      id: createId(),
+      saved_at: new Date().toISOString(),
+      query,
+    };
+    setSavedCitations((prev) => [next, ...prev]);
+    void saveCitationToBackend(next).catch(() => undefined);
+    showToast("Saved citation for quick revision", "success");
   };
 
   const sendPrompt = async (
@@ -1595,7 +1631,7 @@ export default function HomePage() {
 
           <div className="space-y-6">
             {activeChat.messages.map((msg) => (
-              <div key={`print-${msg.id}`} className="break-inside-avoid">
+              <div key={`print-${msg.id}`} className="print-message">
                 {msg.role === "user" ? (
                   <div className="mb-2 rounded-xl border border-gray-300 bg-gray-100 px-4 py-2.5 text-sm font-medium text-gray-900">
                     {msg.content}

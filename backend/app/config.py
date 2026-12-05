@@ -27,6 +27,9 @@ class Settings(BaseSettings):
 
     data_dir: Path = BACKEND_DIR / "data"
     database_url: Optional[str] = None
+    supabase_url: Optional[str] = None
+    supabase_service_role_key: Optional[str] = None
+    supabase_storage_bucket: str = "study-pdfs"
     qdrant_mode: str = "local"  # local | cloud
     qdrant_path: Optional[Path] = None
     qdrant_url: Optional[str] = None

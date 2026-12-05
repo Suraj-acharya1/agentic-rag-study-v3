@@ -706,6 +706,8 @@ class HybridIndexer:
         clean_query = query.strip()
         if not clean_query:
             return []
+        if subject is not None and (not subject.strip() or subject.strip().lower() == "all"):
+            subject = None
         candidate_limit = max(top_k * 4, 25)
         bm25_hits, chunk_lookup = self._bm25_search(
             query=clean_query,
@@ -757,6 +759,8 @@ class HybridIndexer:
         clean_query = query.strip()
         if not clean_query:
             return []
+        if subject is not None and (not subject.strip() or subject.strip().lower() == "all"):
+            subject = None
 
         candidate_limit = max(top_k * 4, 25)
         try:

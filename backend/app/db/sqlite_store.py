@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -36,6 +37,7 @@ class DocumentRecord:
     ready_for_chat: bool = True
     indexed_vectors: bool = True
     status: str = "ready_bm25"
+    storage_path: str = ""
 
 
 @dataclass
@@ -67,6 +69,152 @@ class ChildChunkRecord:
     user_id: str = "default"
 
 
+
+def _normalize_subject_filter(subject: Optional[str]) -> Optional[str]:
+    clean = (subject or "").strip()
+    if not clean or clean.lower() == "all":
+        return None
+    return clean
+
+
+def _translate_sql_for_postgres(sql: str) -> str:
+    """Translate SQLite-style SQL statements and ? placeholders for psycopg3 PostgreSQL."""
+    s = sql.strip()
+    upper = s.upper()
+    if upper.startswith("PRAGMA "):
+        return "SELECT 1"
+
+    # Translate INSERT OR IGNORE INTO ...
+    if upper.startswith("INSERT OR IGNORE INTO"):
+        s = re.sub(r"(?i)^INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", s, count=1)
+        if "ON CONFLICT" not in upper:
+            s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
+
+    # Translate INSERT OR REPLACE INTO known tables
+    elif upper.startswith("INSERT OR REPLACE INTO"):
+        s = re.sub(r"(?i)^INSERT\s+OR\s+REPLACE\s+INTO", "INSERT INTO", s, count=1)
+        if "INTO messages" in s:
+            s = s.rstrip(";") + (
+                " ON CONFLICT (message_id) DO UPDATE SET "
+                "content = EXCLUDED.content, citations_json = EXCLUDED.citations_json, "
+                "traces_json = EXCLUDED.traces_json, model = EXCLUDED.model, retries = EXCLUDED.retries"
+            )
+        elif "INTO password_resets" in s:
+            s = s.rstrip(";") + (
+                " ON CONFLICT (email) DO UPDATE SET "
+                "code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at, "
+                "attempts = EXCLUDED.attempts, created_at = EXCLUDED.created_at"
+            )
+        elif "INTO documents" in s:
+            s = s.rstrip(";") + (
+                " ON CONFLICT (doc_id) DO UPDATE SET "
+                "file_name = EXCLUDED.file_name, subject = EXCLUDED.subject, "
+                "file_path = EXCLUDED.file_path, page_count = EXCLUDED.page_count, "
+                "scanned_pages = EXCLUDED.scanned_pages, ocr_pages = EXCLUDED.ocr_pages, "
+                "warnings = EXCLUDED.warnings, ready_for_chat = EXCLUDED.ready_for_chat, "
+                "indexed_vectors = EXCLUDED.indexed_vectors, status = EXCLUDED.status"
+            )
+        elif "INTO parent_chunks" in s:
+            s = s.rstrip(";") + (
+                " ON CONFLICT (parent_id) DO UPDATE SET "
+                "subject = EXCLUDED.subject, heading = EXCLUDED.heading, "
+                "content = EXCLUDED.content, token_count = EXCLUDED.token_count"
+            )
+        elif "INTO child_chunks" in s:
+            s = s.rstrip(";") + (
+                " ON CONFLICT (child_id) DO UPDATE SET "
+                "subject = EXCLUDED.subject, heading = EXCLUDED.heading, "
+                "content = EXCLUDED.content, token_count = EXCLUDED.token_count"
+            )
+        elif "INTO saved_citations" in s:
+            s = s.rstrip(";") + (
+                " ON CONFLICT (citation_id) DO UPDATE SET "
+                "snippet = EXCLUDED.snippet, query = EXCLUDED.query, saved_at = EXCLUDED.saved_at"
+            )
+        else:
+            s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
+
+    # Replace ? placeholders with %s (outside single-quoted string literals)
+    out: list[str] = []
+    in_single = False
+    for ch in s:
+        if ch == "'":
+            in_single = not in_single
+            out.append(ch)
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+class _PgRow(dict):
+    """Dict-like row that also supports integer indexing like sqlite3.Row (e.g., row[0])."""
+
+    def __init__(self, mapping: dict[str, Any]):
+        super().__init__(mapping)
+        self._values = list(mapping.values())
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+class _PgCompatCursor:
+    def __init__(self, cur: Any):
+        self._cur = cur
+
+    @property
+    def rowcount(self) -> int:
+        return int(self._cur.rowcount or 0)
+
+    def fetchone(self) -> Optional[_PgRow]:
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        return _PgRow(row) if isinstance(row, dict) else row
+
+    def fetchall(self) -> list[_PgRow]:
+        rows = self._cur.fetchall()
+        return [_PgRow(r) if isinstance(r, dict) else r for r in rows]
+
+
+class _PgCompatConnection:
+    def __init__(self, conn: Any):
+        self._conn = conn
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> _PgCompatCursor:
+        pg_sql = _translate_sql_for_postgres(sql)
+        cur = self._conn.execute(pg_sql, tuple(params) if params else None)
+        return _PgCompatCursor(cur)
+
+    def executemany(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> _PgCompatCursor:
+        pg_sql = _translate_sql_for_postgres(sql)
+        with self._conn.cursor() as cur:
+            cur.executemany(pg_sql, [tuple(p) for p in seq_of_params])
+            return _PgCompatCursor(cur)
+
+    def executescript(self, script: str) -> None:
+        for stmt in script.split(";"):
+            clean = stmt.strip()
+            if not clean:
+                continue
+            pg_sql = _translate_sql_for_postgres(clean)
+            if pg_sql == "SELECT 1":
+                continue
+            self._conn.execute(pg_sql)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
 class SQLiteStore:
     """
     Relational persistence layer (SQLite with PostgreSQL-ready schema via DATABASE_URL)
@@ -80,6 +228,10 @@ class SQLiteStore:
         database_url: Optional[str] = None,
     ) -> None:
         self.database_url = (database_url or "").strip() or None
+        self.is_postgres = bool(
+            self.database_url
+            and self.database_url.lower().startswith(("postgres://", "postgresql://"))
+        )
         if self.database_url and self.database_url.startswith("sqlite:///"):
             resolved = self.database_url[len("sqlite:///") :]
             self.db_path = Path(resolved)
@@ -89,7 +241,27 @@ class SQLiteStore:
         self.init_db()
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self) -> Iterator[Any]:
+        if self.is_postgres:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            raw_conn = psycopg.connect(
+                self.database_url,
+                row_factory=dict_row,
+                connect_timeout=15,
+            )
+            conn = _PgCompatConnection(raw_conn)
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+            return
+
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
@@ -102,13 +274,18 @@ class SQLiteStore:
         finally:
             conn.close()
 
-    @staticmethod
     def _ensure_column(
-        conn: sqlite3.Connection,
+        self,
+        conn: Any,
         table: str,
         column: str,
         col_def: str,
     ) -> None:
+        if self.is_postgres:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {col_def}"
+            )
+            return
         cols = {
             row["name"]
             for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
@@ -312,6 +489,34 @@ class SQLiteStore:
             self._ensure_column(conn, "documents", "ready_for_chat", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "documents", "indexed_vectors", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "documents", "status", "TEXT NOT NULL DEFAULT 'ready_bm25'")
+            self._ensure_column(conn, "documents", "storage_path", "TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS saved_citations (
+                    citation_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    page_number INTEGER NOT NULL,
+                    page_numbers TEXT NOT NULL DEFAULT '[]',
+                    section_heading TEXT NOT NULL DEFAULT '',
+                    parent_id TEXT NOT NULL DEFAULT '',
+                    child_id TEXT NOT NULL DEFAULT '',
+                    source_id INTEGER NOT NULL DEFAULT 1,
+                    rerank_score REAL NOT NULL DEFAULT 0.0,
+                    snippet TEXT NOT NULL DEFAULT '',
+                    query TEXT DEFAULT '',
+                    saved_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_saved_citations_user
+                    ON saved_citations(user_id, saved_at)
+                """
+            )
 
             conn.executescript(
                 """
@@ -731,9 +936,10 @@ class SQLiteStore:
         if user_id:
             clauses.append("user_id = ?")
             params.append(user_id)
-        if subject:
-            clauses.append("subject = ?")
-            params.append(subject)
+        norm_subject = _normalize_subject_filter(subject)
+        if norm_subject:
+            clauses.append("LOWER(subject) = LOWER(?)")
+            params.append(norm_subject)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
@@ -778,9 +984,10 @@ class SQLiteStore:
         if user_id:
             clauses.append("user_id = ?")
             params.append(user_id)
-        if subject:
-            clauses.append("subject = ?")
-            params.append(subject)
+        norm_subject = _normalize_subject_filter(subject)
+        if norm_subject:
+            clauses.append("LOWER(subject) = LOWER(?)")
+            params.append(norm_subject)
         if doc_id:
             clauses.append("doc_id = ?")
             params.append(doc_id)
@@ -788,7 +995,7 @@ class SQLiteStore:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM parent_chunks {where_sql} ORDER BY doc_id ASC, page_number ASC, rowid ASC",
+                f"SELECT * FROM parent_chunks {where_sql} ORDER BY doc_id ASC, page_number ASC, parent_id ASC",
                 params,
             ).fetchall()
 
@@ -805,9 +1012,10 @@ class SQLiteStore:
         if user_id:
             clauses.append("user_id = ?")
             params.append(user_id)
-        if subject:
-            clauses.append("subject = ?")
-            params.append(subject)
+        norm_subject = _normalize_subject_filter(subject)
+        if norm_subject:
+            clauses.append("LOWER(subject) = LOWER(?)")
+            params.append(norm_subject)
         if doc_id:
             clauses.append("doc_id = ?")
             params.append(doc_id)
@@ -815,7 +1023,7 @@ class SQLiteStore:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM child_chunks {where_sql} ORDER BY rowid ASC",
+                f"SELECT * FROM child_chunks {where_sql} ORDER BY page_number ASC, child_id ASC",
                 params,
             ).fetchall()
 
@@ -865,7 +1073,11 @@ class SQLiteStore:
     def delete_subject_folder(self, user_id: str, name: str) -> None:
         with self._connect() as conn:
             conn.execute(
-                "DELETE FROM subjects WHERE user_id = ? AND name = ?",
+                "DELETE FROM subjects WHERE user_id = ? AND LOWER(name) = LOWER(?)",
+                (user_id, name),
+            )
+            conn.execute(
+                "UPDATE conversations SET subject = NULL WHERE user_id = ? AND LOWER(subject) = LOWER(?)",
                 (user_id, name),
             )
 
@@ -879,24 +1091,37 @@ class SQLiteStore:
         new_prefix = f"[{new_subject} | "
         with self._connect() as conn:
             if user_id:
+                existing_subj = conn.execute(
+                    "SELECT pinned FROM subjects WHERE user_id = ? AND LOWER(name) = LOWER(?)",
+                    (user_id, old_subject),
+                ).fetchone()
+                was_pinned = int(existing_subj["pinned"]) if existing_subj else 0
                 cur = conn.execute(
-                    "UPDATE documents SET subject = ? WHERE subject = ? AND user_id = ?",
+                    "UPDATE documents SET subject = ? WHERE LOWER(subject) = LOWER(?) AND user_id = ?",
                     (new_subject, old_subject, user_id),
                 )
                 conn.execute(
-                    "UPDATE conversations SET subject = ? WHERE subject = ? AND user_id = ?",
+                    "UPDATE conversations SET subject = ? WHERE LOWER(subject) = LOWER(?) AND user_id = ?",
                     (new_subject, old_subject, user_id),
                 )
                 conn.execute(
-                    "DELETE FROM subjects WHERE user_id = ? AND name = ?",
+                    "UPDATE saved_citations SET subject = ? WHERE LOWER(subject) = LOWER(?) AND user_id = ?",
+                    (new_subject, old_subject, user_id),
+                )
+                conn.execute(
+                    "UPDATE flashcard_decks SET subject = ? WHERE LOWER(subject) = LOWER(?) AND user_id = ?",
+                    (new_subject, old_subject, user_id),
+                )
+                conn.execute(
+                    "DELETE FROM subjects WHERE user_id = ? AND LOWER(name) = LOWER(?)",
                     (user_id, old_subject),
                 )
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO subjects (user_id, name, pinned, created_at)
-                    VALUES (?, ?, 0, ?)
+                    VALUES (?, ?, ?, ?)
                     """,
-                    (user_id, new_subject, datetime.now(timezone.utc).isoformat()),
+                    (user_id, new_subject, was_pinned, datetime.now(timezone.utc).isoformat()),
                 )
                 for table in ("parent_chunks", "child_chunks"):
                     conn.execute(
@@ -1050,7 +1275,7 @@ class SQLiteStore:
                 f"""
                 SELECT * FROM messages
                 WHERE user_id = ? AND conversation_id IN ({placeholders})
-                ORDER BY created_at ASC, rowid ASC
+                ORDER BY created_at ASC, message_id ASC
                 """,
                 [user_id, *conv_ids],
             ).fetchall()
@@ -1100,7 +1325,7 @@ class SQLiteStore:
                 """
                 SELECT * FROM messages
                 WHERE conversation_id = ? AND user_id = ?
-                ORDER BY created_at ASC, rowid ASC
+                ORDER BY created_at ASC, message_id ASC
                 """,
                 (conversation_id, user_id),
             ).fetchall()
@@ -1267,9 +1492,10 @@ class SQLiteStore:
             "FROM child_chunks WHERE user_id = ?"
         )
         params: list[Any] = [user_id]
-        if subject and subject.strip() and subject.strip().lower() != "all":
-            sql += " AND subject = ?"
-            params.append(subject.strip())
+        norm_subject = _normalize_subject_filter(subject)
+        if norm_subject:
+            sql += " AND LOWER(subject) = LOWER(?)"
+            params.append(norm_subject)
         if doc_id and doc_id.strip():
             sql += " AND doc_id = ?"
             params.append(doc_id.strip())
@@ -1899,6 +2125,122 @@ class SQLiteStore:
             "child_chunks_count": int(children_count),
         }
 
+    def update_document_storage_path(
+        self,
+        doc_id: str,
+        storage_path: str,
+        user_id: Optional[str] = None,
+    ) -> None:
+        with self._connect() as conn:
+            if user_id:
+                conn.execute(
+                    "UPDATE documents SET storage_path = ? WHERE doc_id = ? AND user_id = ?",
+                    (storage_path, doc_id, user_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE documents SET storage_path = ? WHERE doc_id = ?",
+                    (storage_path, doc_id),
+                )
+
+    def list_saved_citations(self, user_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM saved_citations WHERE user_id = ? ORDER BY saved_at DESC",
+                (user_id,),
+            ).fetchall()
+        return [
+            {
+                "id": str(r["citation_id"]),
+                "doc_id": str(r["doc_id"]),
+                "file_name": str(r["file_name"]),
+                "subject": str(r["subject"]),
+                "page_number": int(r["page_number"]),
+                "page_numbers": json.loads(r["page_numbers"] or "[]"),
+                "section_heading": str(r["section_heading"] or ""),
+                "parent_id": str(r["parent_id"] or ""),
+                "child_id": str(r["child_id"] or ""),
+                "source_id": int(r["source_id"] or 1),
+                "rerank_score": float(r["rerank_score"] or 0.0),
+                "snippet": str(r["snippet"] or ""),
+                "query": str(r["query"] or ""),
+                "saved_at": str(r["saved_at"]),
+            }
+            for r in rows
+        ]
+
+    def upsert_saved_citation(
+        self,
+        *,
+        user_id: str,
+        citation_id: str,
+        doc_id: str,
+        file_name: str,
+        subject: str,
+        page_number: int,
+        page_numbers: Sequence[int] = (),
+        section_heading: str = "",
+        parent_id: str = "",
+        child_id: str = "",
+        source_id: int = 1,
+        rerank_score: float = 0.0,
+        snippet: str = "",
+        query: str = "",
+        saved_at: Optional[str] = None,
+    ) -> dict[str, Any]:
+        ts = saved_at or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO saved_citations (
+                    citation_id, user_id, doc_id, file_name, subject, page_number,
+                    page_numbers, section_heading, parent_id, child_id, source_id,
+                    rerank_score, snippet, query, saved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    citation_id,
+                    user_id,
+                    doc_id,
+                    file_name,
+                    subject,
+                    int(page_number),
+                    json.dumps(list(page_numbers) or [int(page_number)]),
+                    section_heading,
+                    parent_id,
+                    child_id,
+                    int(source_id),
+                    float(rerank_score),
+                    snippet,
+                    query,
+                    ts,
+                ),
+            )
+        return {
+            "id": citation_id,
+            "doc_id": doc_id,
+            "file_name": file_name,
+            "subject": subject,
+            "page_number": int(page_number),
+            "page_numbers": list(page_numbers) or [int(page_number)],
+            "section_heading": section_heading,
+            "parent_id": parent_id,
+            "child_id": child_id,
+            "source_id": int(source_id),
+            "rerank_score": float(rerank_score),
+            "snippet": snippet,
+            "query": query,
+            "saved_at": ts,
+        }
+
+    def delete_saved_citation(self, citation_id: str, user_id: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM saved_citations WHERE citation_id = ? AND user_id = ?",
+                (citation_id, user_id),
+            )
+            return int(cur.rowcount)
+
     @staticmethod
     def _row_to_document(row: sqlite3.Row) -> DocumentRecord:
         keys = row.keys()
@@ -1916,6 +2258,7 @@ class SQLiteStore:
             ready_for_chat=bool(row["ready_for_chat"]) if "ready_for_chat" in keys else True,
             indexed_vectors=bool(row["indexed_vectors"]) if "indexed_vectors" in keys else True,
             status=str(row["status"]) if "status" in keys and row["status"] else "ready_bm25",
+            storage_path=str(row["storage_path"]) if "storage_path" in keys and row["storage_path"] else "",
         )
 
     @staticmethod

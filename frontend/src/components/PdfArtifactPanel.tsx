@@ -8,7 +8,7 @@ import {
   FileText,
   X,
 } from "lucide-react";
-import { API_BASE_URL, fetchDocumentPages } from "@/lib/api";
+import { fetchDocumentPages, fetchPdfBlobUrl } from "@/lib/api";
 import type {
   ActivePdfTarget,
   DocumentItem,
@@ -65,6 +65,10 @@ export function PdfArtifactPanel({
     String(effectiveTarget?.page_number || 1)
   );
   const [extractedPages, setExtractedPages] = useState<DocumentPageItem[]>([]);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [blobLoading, setBlobLoading] = useState(false);
+  const [blobError, setBlobError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<"pdf" | "text">("pdf");
 
   // Sync parent state when auto-selecting a doc on panel open or upload
   useEffect(() => {
@@ -91,8 +95,9 @@ export function PdfArtifactPanel({
     }
   }, [targetDocId, targetPage]);
 
+  // Always load extracted pages so Text View works instantly for PDFs, PPTX, DOCX, and mobile fallback
   useEffect(() => {
-    if (!targetDocId || isPdf) {
+    if (!targetDocId) {
       setExtractedPages([]);
       return;
     }
@@ -107,7 +112,45 @@ export function PdfArtifactPanel({
     return () => {
       cancelled = true;
     };
-  }, [targetDocId, isPdf]);
+  }, [targetDocId]);
+
+  // Fetch raw PDF/image via authenticated Bearer token -> Blob URL (fixes cross-origin 401 blank iframe!)
+  useEffect(() => {
+    if (!targetDocId || (!isPdf && !isImage)) {
+      setBlobUrl(null);
+      setBlobError(null);
+      setBlobLoading(false);
+      return;
+    }
+    let cancelled = false;
+    let createdUrl: string | null = null;
+    setBlobLoading(true);
+    setBlobError(null);
+    setViewMode("pdf");
+    fetchPdfBlobUrl(targetDocId)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        createdUrl = url;
+        setBlobUrl(url);
+        setBlobLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setBlobUrl(null);
+        setBlobError(err instanceof Error ? err.message : "Could not load raw PDF file.");
+        setBlobLoading(false);
+        if (isPdf) setViewMode("text");
+      });
+    return () => {
+      cancelled = true;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [targetDocId, isPdf, isImage]);
 
   const totalPages = activeDocRecord?.page_count || 0;
 
@@ -130,10 +173,8 @@ export function PdfArtifactPanel({
     }
   };
 
-  const fileUrl = effectiveTarget
-    ? `${API_BASE_URL}/pdf/${encodeURIComponent(effectiveTarget.doc_id)}`
-    : null;
-  const iframeSrc = fileUrl && isPdf ? `${fileUrl}#page=${pageNumber}` : fileUrl;
+  const fileUrl = blobUrl;
+  const iframeSrc = blobUrl && isPdf ? `${blobUrl}#page=${pageNumber}` : blobUrl;
   const touchStartY = useRef<number | null>(null);
   const currentExtractedPage =
     extractedPages.find((p) => p.page_number === pageNumber) ||
@@ -210,6 +251,32 @@ export function PdfArtifactPanel({
               <ExternalLink className="h-3.5 w-3.5" />
             </a>
           )}
+          {isPdf && effectiveTarget && (
+            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setViewMode("pdf")}
+                className={`rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                  viewMode === "pdf"
+                    ? "bg-[var(--accent-blue)] text-white"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("text")}
+                className={`rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                  viewMode === "text"
+                    ? "bg-[var(--accent-blue)] text-white"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                Text
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={onClose}
@@ -275,7 +342,7 @@ export function PdfArtifactPanel({
 
       {/* Document Content Viewer */}
       <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-        {!fileUrl || !effectiveTarget ? (
+        {!effectiveTarget ? (
           <div className="flex flex-1 flex-col items-center justify-center text-center px-6">
             <FileText className="h-10 w-10 text-[var(--text-muted)]/50 mb-3" />
             <p className="text-sm font-medium text-[var(--text-primary)]">
@@ -285,14 +352,35 @@ export function PdfArtifactPanel({
               Drop files anywhere or upload via the + menu to inspect them here.
             </p>
           </div>
-        ) : isPdf ? (
-          <iframe
-            key={`${effectiveTarget.doc_id}-${pageNumber}`}
-            src={iframeSrc || undefined}
-            title={effectiveTarget.file_name}
-            className="h-full w-full flex-1 border-0 bg-white"
-          />
-        ) : isImage ? (
+        ) : isPdf && viewMode === "pdf" ? (
+          blobLoading ? (
+            <div className="flex flex-1 flex-col items-center justify-center text-center px-6">
+              <p className="text-xs text-[var(--text-muted)]">
+                Loading authenticated PDF viewer…
+              </p>
+            </div>
+          ) : iframeSrc ? (
+            <iframe
+              key={`${effectiveTarget.doc_id}-${pageNumber}`}
+              src={iframeSrc}
+              title={effectiveTarget.file_name}
+              className="h-full w-full flex-1 border-0 bg-white"
+            />
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center text-center px-6 space-y-2">
+              <p className="text-xs text-amber-400">
+                {blobError || "Raw PDF file unavailable on server disk."}
+              </p>
+              <button
+                type="button"
+                onClick={() => setViewMode("text")}
+                className="rounded-lg bg-[var(--accent-blue)] px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
+              >
+                Open Extracted Text View
+              </button>
+            </div>
+          )
+        ) : isImage && fileUrl ? (
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
             <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
               {/* eslint-disable-next-line @next/next/no-img-element */}
