@@ -37,7 +37,9 @@ export type WorkspaceModalKind =
   | "library"
   | "inspector"
   | "citations"
-  | "customize";
+  | "customize"
+  | "settings";
+
 
 type ContextMenuState =
   | { kind: "subject"; key: string; x: number; y: number }
