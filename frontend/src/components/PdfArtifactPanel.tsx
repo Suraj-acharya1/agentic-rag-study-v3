@@ -6,6 +6,8 @@ import {
   ChevronRight,
   ExternalLink,
   FileText,
+  Maximize2,
+  Minimize2,
   X,
 } from "lucide-react";
 import { fetchDocumentPages, fetchPdfBlobUrl } from "@/lib/api";
@@ -69,6 +71,7 @@ export function PdfArtifactPanel({
   const [blobLoading, setBlobLoading] = useState(false);
   const [blobError, setBlobError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"pdf" | "text">("pdf");
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Sync parent state when auto-selecting a doc on panel open or upload
   useEffect(() => {
@@ -184,11 +187,19 @@ export function PdfArtifactPanel({
   return (
     <>
       <div
-        onClick={onClose}
+        onClick={() => (isFullscreen ? setIsFullscreen(false) : onClose())}
         aria-hidden="true"
-        className="no-print fixed inset-0 z-40 bg-black/55 backdrop-blur-[1px] md:hidden"
+        className={`no-print fixed inset-0 z-40 bg-black/70 backdrop-blur-[2px] ${
+          isFullscreen ? "" : "md:hidden"
+        }`}
       />
-      <aside className="no-print fixed inset-x-0 bottom-0 top-10 z-50 flex flex-col rounded-t-3xl border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] shadow-2xl md:static md:inset-auto md:z-auto md:h-full md:w-[44%] md:min-w-[360px] md:max-w-[680px] md:shrink-0 md:rounded-none md:border-t-0 md:border-l md:shadow-none">
+      <aside
+        className={`no-print flex flex-col bg-[var(--bg-sidebar)] shadow-2xl transition-all ${
+          isFullscreen
+            ? "fixed inset-2 sm:inset-4 z-50 rounded-2xl border border-[var(--border-subtle)]"
+            : "fixed inset-x-0 bottom-0 top-10 z-50 rounded-t-3xl border-t border-[var(--border-subtle)] md:static md:inset-auto md:z-auto md:h-full md:w-[54%] md:min-w-[440px] md:max-w-[880px] md:shrink-0 md:rounded-none md:border-t-0 md:border-l md:shadow-none"
+        }`}
+      >
         {/* Mobile bottom-sheet swipe handle */}
         <div
           onTouchStart={(e) => {
@@ -240,6 +251,24 @@ export function PdfArtifactPanel({
         </div>
 
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setIsFullscreen((prev) => !prev)}
+            title={isFullscreen ? "Exit full-screen PDF reader" : "Expand PDF reader to full screen"}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+          >
+            {isFullscreen ? (
+              <>
+                <Minimize2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Split View</span>
+              </>
+            ) : (
+              <>
+                <Maximize2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Full Screen</span>
+              </>
+            )}
+          </button>
           {iframeSrc && (
             <a
               href={iframeSrc}

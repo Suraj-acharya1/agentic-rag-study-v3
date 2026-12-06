@@ -186,42 +186,52 @@ export default function HomePage() {
   }, []);
 
   const refreshBackendData = useCallback(async () => {
-    try {
-      const [docs, healthData, dashData, convData] = await Promise.all([
-        fetchDocuments(),
-        fetchHealth(),
-        fetchDashboard(),
-        fetchConversations(),
-      ]);
-      setDocuments(docs);
-      setHealth(healthData);
-      setDashboard(dashData);
-      if (convData.length > 0) {
-        setChats(convData);
-      }
-      if (dashData?.subjects) {
+    const [docsRes, healthRes, dashRes, convRes, citRes] = await Promise.allSettled([
+      fetchDocuments(),
+      fetchHealth(),
+      fetchDashboard(),
+      fetchConversations(),
+      fetchSavedCitations(),
+    ]);
+    if (docsRes.status === "fulfilled") {
+      setDocuments(docsRes.value);
+      setCustomSubjects((prev) => {
+        const merged = new Set(prev);
+        for (const d of docsRes.value) {
+          if (d.subject) merged.add(d.subject);
+        }
+        return Array.from(merged);
+      });
+    }
+    if (healthRes.status === "fulfilled") {
+      setHealth(healthRes.value);
+    } else {
+      setHealth(null);
+    }
+    if (dashRes.status === "fulfilled") {
+      setDashboard(dashRes.value);
+      if (dashRes.value?.subjects) {
         setCustomSubjects((prev) => {
           const merged = new Set(prev);
-          for (const s of dashData.subjects) {
+          for (const s of dashRes.value.subjects) {
             merged.add(s.subject);
           }
           return Array.from(merged);
         });
         setPinnedSubjects((prev) => {
           const merged = new Set(prev);
-          for (const s of dashData.subjects) {
+          for (const s of dashRes.value.subjects) {
             if (s.pinned) merged.add(s.subject);
           }
           return Array.from(merged);
         });
       }
-    } catch {
-      try {
-        const healthData = await fetchHealth();
-        setHealth(healthData);
-      } catch {
-        setHealth(null);
-      }
+    }
+    if (convRes.status === "fulfilled" && convRes.value.length > 0) {
+      setChats(convRes.value);
+    }
+    if (citRes.status === "fulfilled" && citRes.value.length > 0) {
+      setSavedCitations(citRes.value);
     }
   }, []);
 
@@ -543,7 +553,7 @@ export default function HomePage() {
       shareUrl = `Subject: ${subject} (${matchingDocs.length} doc(s))`;
     }
     try {
-      await navigator.clipboard.writeText(shareUrl);
+      try { await navigator.clipboard.writeText(shareUrl); } catch { window.prompt("Copy share link:", shareUrl); }
       showToast(`Copied shareable link for ${subject}`, "success");
     } catch {
       showToast(`Share link ready: ${shareUrl}`, "info");
@@ -580,7 +590,7 @@ export default function HomePage() {
   };
 
   const handleUploadFiles = useCallback(
-    async (files: FileList, requestedSubject: string) => {
+    async (files: FileList, requestedSubject: string, attachToChat = true) => {
       if (!authUser) return;
       const fileArray = Array.from(files);
       if (fileArray.length === 0) return;
@@ -644,21 +654,30 @@ export default function HomePage() {
               ready_for_chat: u.ready_for_chat ?? true,
               indexed_vectors: isFinal ? true : (u.indexed_vectors ?? false),
             };
-            setAttachedDocs((prev) =>
+            setDocuments((prev) =>
               prev.some((d) => d.doc_id === docItem.doc_id)
-                ? prev
-                : [...prev, docItem]
+                ? prev.map((d) => (d.doc_id === docItem.doc_id ? docItem : d))
+                : [docItem, ...prev]
             );
+            if (attachToChat) {
+              setAttachedDocs((prev) =>
+                prev.some((d) => d.doc_id === docItem.doc_id)
+                  ? prev
+                  : [...prev, docItem]
+              );
+            }
             if (!notifiedReady) {
               notifiedReady = true;
-              setActivePdfTarget({
-                doc_id: u.doc_id,
-                file_name: u.file_name,
-                page_number: 1,
-                subject: u.subject,
-              });
-              if (activeView === "chat") {
-                setIsPdfPanelOpen(true);
+              if (attachToChat) {
+                setActivePdfTarget({
+                  doc_id: u.doc_id,
+                  file_name: u.file_name,
+                  page_number: 1,
+                  subject: u.subject,
+                });
+                if (activeView === "chat") {
+                  setIsPdfPanelOpen(true);
+                }
               }
               showToast(
                 isFinal
@@ -1240,7 +1259,7 @@ export default function HomePage() {
     }
 
     try {
-      await navigator.clipboard.writeText(shareUrl);
+      try { await navigator.clipboard.writeText(shareUrl); } catch { window.prompt("Copy share link:", shareUrl); }
       showToast("Read-only share link copied to clipboard", "success");
     } catch {
       showToast(`Share URL ready: ${shareUrl}`, "info");
@@ -1432,7 +1451,7 @@ export default function HomePage() {
               setActiveChatId(null);
               setActiveView("chat");
             }}
-            onUploadFiles={handleUploadFiles}
+            onUploadFiles={(files, subj) => handleUploadFiles(files, subj, false)}
             onSummarizeSubject={(subj) => handleSummarizeActiveDocs(subj)}
             onQuizSubject={(subj) => {
               setFlashcardSubject(subj);

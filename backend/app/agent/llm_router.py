@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar, Token
 import json
 import logging
 import re
@@ -292,6 +293,29 @@ def _extract_completion_text(response: Any) -> str:
     return ""
 
 
+
+_USER_BYOK_KEYS: ContextVar[tuple[Optional[str], Optional[str]]] = ContextVar(
+    "user_byok_keys", default=(None, None)
+)
+
+
+def set_request_byok_keys(
+    groq_key: Optional[str], gemini_key: Optional[str]
+) -> Token[tuple[Optional[str], Optional[str]]]:
+    g = (groq_key or "").strip() or None
+    m = (gemini_key or "").strip() or None
+    return _USER_BYOK_KEYS.set((g, m))
+
+
+def reset_request_byok_keys(token: Token[tuple[Optional[str], Optional[str]]]) -> None:
+    _USER_BYOK_KEYS.reset(token)
+
+
+def has_request_byok_keys() -> bool:
+    g, m = _USER_BYOK_KEYS.get()
+    return bool(g or m)
+
+
 class LLMRouter:
     """
     Direct async httpx OpenAI-compatible LLM router with automatic fallback,
@@ -320,6 +344,16 @@ class LLMRouter:
         self._acompletion_fn = acompletion_fn
         self.tier_models = tier_models or DEFAULT_TIER_MODEL_MAP
         self._http_transport = http_transport
+
+    @property
+    def _active_groq_key(self) -> Optional[str]:
+        user_groq, _ = _USER_BYOK_KEYS.get()
+        return user_groq or self.groq_api_key
+
+    @property
+    def _active_gemini_key(self) -> Optional[str]:
+        _, user_gemini = _USER_BYOK_KEYS.get()
+        return user_gemini or self.gemini_api_key
 
     def _build_client(self) -> httpx.AsyncClient:
         timeout = httpx.Timeout(
@@ -360,7 +394,7 @@ class LLMRouter:
             models = tier_map.get(provider, ())
             if provider == "groq":
                 if not include_unconfigured and not _is_configured_key(
-                    self.groq_api_key
+                    self._active_groq_key
                 ):
                     continue
                 for raw_model in models:
@@ -369,12 +403,12 @@ class LLMRouter:
                             provider="groq",
                             model=_strip_provider_prefix("groq", raw_model),
                             endpoint=GROQ_ENDPOINT,
-                            api_key=self.groq_api_key,
+                            api_key=self._active_groq_key,
                         )
                     )
             elif provider == "gemini":
                 if not include_unconfigured and not _is_configured_key(
-                    self.gemini_api_key
+                    self._active_gemini_key
                 ):
                     continue
                 for raw_model in models:
@@ -383,7 +417,7 @@ class LLMRouter:
                             provider="gemini",
                             model=_strip_provider_prefix("gemini", raw_model),
                             endpoint=GEMINI_ENDPOINT,
-                            api_key=self.gemini_api_key,
+                            api_key=self._active_gemini_key,
                         )
                     )
             elif provider == "ollama":
@@ -442,7 +476,7 @@ class LLMRouter:
                     provider="groq",
                     model=GROQ_HIGH_TPM_MODEL,
                     endpoint=GROQ_ENDPOINT,
-                    api_key=target.api_key or self.groq_api_key,
+                    api_key=target.api_key or self._active_groq_key,
                 ),
             )
             scout_injected = True
@@ -529,7 +563,7 @@ class LLMRouter:
                     )
             except Exception as exc:
                 safe_err = sanitize_error_message(
-                    exc, secrets=(self.groq_api_key, self.gemini_api_key)
+                    exc, secrets=(self._active_groq_key, self._active_gemini_key)
                 )
                 errors.append(f"{target.display_name}: {safe_err}")
                 active_messages, trimmed_413_done, scout_injected = (
@@ -550,13 +584,13 @@ class LLMRouter:
                     continue
                 raise RuntimeError(
                     format_friendly_llm_error(
-                        safe_err, secrets=(self.groq_api_key, self.gemini_api_key)
+                        safe_err, secrets=(self._active_groq_key, self._active_gemini_key)
                     )
                 ) from exc
 
         raise LLMRouterError(
             format_friendly_llm_error(
-                " | ".join(errors), secrets=(self.groq_api_key, self.gemini_api_key)
+                " | ".join(errors), secrets=(self._active_groq_key, self._active_gemini_key)
             )
         )
 
@@ -681,7 +715,7 @@ class LLMRouter:
                 return
             except Exception as exc:
                 safe_err = sanitize_error_message(
-                    exc, secrets=(self.groq_api_key, self.gemini_api_key)
+                    exc, secrets=(self._active_groq_key, self._active_gemini_key)
                 )
                 errors.append(f"{target.display_name}: {safe_err}")
                 if not emitted_any:
@@ -705,12 +739,12 @@ class LLMRouter:
                     continue
                 raise RuntimeError(
                     format_friendly_llm_error(
-                        safe_err, secrets=(self.groq_api_key, self.gemini_api_key)
+                        safe_err, secrets=(self._active_groq_key, self._active_gemini_key)
                     )
                 ) from exc
 
         raise LLMRouterError(
             format_friendly_llm_error(
-                " | ".join(errors), secrets=(self.groq_api_key, self.gemini_api_key)
+                " | ".join(errors), secrets=(self._active_groq_key, self._active_gemini_key)
             )
         )

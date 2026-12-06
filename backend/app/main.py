@@ -633,6 +633,33 @@ def create_app(
         allow_headers=["*"],
     )
 
+    FREE_DAILY_QUOTA = int(os.getenv("FREE_DAILY_QUOTA", "20") or "20")
+
+    @app.middleware("http")
+    async def byok_headers_middleware(request: Request, call_next):
+        user_groq = request.headers.get("X-User-Groq-Key")
+        user_gemini = request.headers.get("X-User-Gemini-Key")
+        token = set_request_byok_keys(user_groq, user_gemini)
+        try:
+            return await call_next(request)
+        finally:
+            reset_request_byok_keys(token)
+
+    def _enforce_daily_quota(user_id: str) -> None:
+        if has_request_byok_keys() or FREE_DAILY_QUOTA <= 0:
+            return
+        store_obj: SQLiteStore = app.state.store
+        used = store_obj.get_daily_quota_usage(user_id)
+        if used >= FREE_DAILY_QUOTA:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Daily free limit reached ({used}/{FREE_DAILY_QUOTA} requests today). "
+                    "Add your own free Groq or Gemini API key in Settings → API Keys (BYOK) for unlimited access."
+                ),
+            )
+
+
     def _secrets_tuple() -> tuple[Optional[str], ...]:
         cfg_state: Settings = app.state.settings
         return (cfg_state.gemini_api_key, cfg_state.groq_api_key, cfg_state.qdrant_api_key)
@@ -1133,6 +1160,27 @@ def create_app(
             stage1_done = True
 
             # Mark immediately ready_bm25 so user can chat in <0.5s while Qdrant embeds run in background
+            # Persist raw PDF to Supabase Storage BEFORE marking ready so PDF Viewer works immediately
+            sb_storage: SupabaseStorageClient = app.state.supabase_storage
+            if sb_storage.enabled and file_path.exists():
+                try:
+                    raw_bytes = await asyncio.to_thread(file_path.read_bytes)
+                    ext_mime = MIME_BY_EXTENSION.get(file_path.suffix.lower(), "application/octet-stream")
+                    storage_obj = await asyncio.to_thread(
+                        sb_storage.upload_bytes,
+                        user_id=user_id,
+                        doc_id=doc_id,
+                        file_name=original_name,
+                        data=raw_bytes,
+                        content_type=ext_mime,
+                    )
+                    if storage_obj:
+                        store.update_document_storage_path(doc_id, storage_obj, user_id=user_id)
+                    else:
+                        logger.warning("Stage 1 Supabase Storage upload returned None for %s", doc_id)
+                except Exception as sb_exc:
+                    logger.warning("Stage 1 Supabase Storage upload error for %s: %s", doc_id, sb_exc)
+
             _publish_job_update(
                 job_id,
                 {
@@ -1186,24 +1234,6 @@ def create_app(
         # Stage 2 runs non-blocking with strict try/except/finally so UI "Indexing..." never hangs
         stage2_ok = False
         stage2_err: Optional[str] = None
-        # Persist raw file to Supabase Storage in background (non-blocking)
-        sb_storage: SupabaseStorageClient = app.state.supabase_storage
-        if sb_storage.enabled and file_path.exists():
-            try:
-                raw_bytes = await asyncio.to_thread(file_path.read_bytes)
-                ext_mime = MIME_BY_EXTENSION.get(file_path.suffix.lower(), "application/octet-stream")
-                storage_obj = await asyncio.to_thread(
-                    sb_storage.upload_bytes,
-                    user_id=user_id,
-                    doc_id=doc_id,
-                    file_name=original_name,
-                    data=raw_bytes,
-                    content_type=ext_mime,
-                )
-                if storage_obj:
-                    store.update_document_storage_path(doc_id, storage_obj, user_id=user_id)
-            except Exception as sb_exc:
-                logger.warning("Background Supabase Storage upload skipped for %s: %s", doc_id, sb_exc)
 
         try:
             await asyncio.to_thread(
@@ -1797,6 +1827,7 @@ def create_app(
         user: AuthUser = Depends(get_current_user),
     ) -> StreamingResponse:
         agent_graph: AgenticRAGGraph = app.state.agent_graph
+        _enforce_daily_quota(user.user_id)
         store: SQLiteStore = app.state.store
 
         conv_id = payload.conversation_id
@@ -1918,6 +1949,7 @@ def create_app(
         payload: FlashcardsRequest,
         user: AuthUser = Depends(get_current_user),
     ) -> FlashcardsResponse:
+        _enforce_daily_quota(user.user_id)
         store: SQLiteStore = app.state.store
         indexer: HybridIndexer = app.state.indexer
         reranker: CrossEncoderReranker = app.state.reranker
@@ -1938,6 +1970,14 @@ def create_app(
             fast_full_doc_max_pages=cfg_state.fast_full_doc_max_pages,
             fast_full_doc_max_chars=cfg_state.fast_full_doc_max_chars,
             user_id=user.user_id,
+        )
+        store.log_study_activity(
+            user_id=user.user_id,
+            activity_type="flashcard_generate",
+            subject=payload.subject or "all",
+            topic=(payload.topic or "")[:100],
+            score=None,
+            metadata={"cards_count": len(result.get("cards", []))},
         )
         return FlashcardsResponse(**result)
 
@@ -2116,6 +2156,21 @@ def create_app(
         store: SQLiteStore = app.state.store
         deleted = store.delete_saved_citation(citation_id, user.user_id)
         return {"status": "deleted" if deleted else "not_found", "id": citation_id}
+
+
+    @app.get("/quota")
+    async def get_user_quota(
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        store: SQLiteStore = app.state.store
+        used = store.get_daily_quota_usage(user.user_id)
+        using_byok = has_request_byok_keys()
+        return {
+            "used_today": used,
+            "daily_limit": FREE_DAILY_QUOTA,
+            "remaining": None if using_byok else max(0, FREE_DAILY_QUOTA - used),
+            "using_byok": using_byok,
+        }
 
     @app.get("/health", response_model=HealthResponse)
     async def health_check() -> HealthResponse:

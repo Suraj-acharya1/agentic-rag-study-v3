@@ -179,6 +179,16 @@ class PDFParser:
 
             # Fast page.get_text("text") preserves 1-indexed pages cleanly in <100ms
             raw_pages = self._extract_fast_text_pages(doc)
+            # Detect whether this PDF is mostly scanned/image-only vs digital text
+            sample_slice = raw_pages[: min(8, len(raw_pages))]
+            digital_pages_in_sample = sum(
+                1 for txt in sample_slice if len(_ALNUM_RE.findall(txt or "")) >= self.min_text_chars
+            )
+            pdf_is_mostly_scanned = (
+                len(sample_slice) > 0 and digital_pages_in_sample == 0
+            )
+            max_scanned_ocr_pages = 25 if fast_mode else 60
+            ocr_attempts_used = 0
 
             parsed_pages: list[ParsedPage] = []
             scanned_pages: list[int] = []
@@ -205,15 +215,22 @@ class PDFParser:
                     if has_images or has_drawings:
                         is_scanned = True
                         scanned_pages.append(page_number)
-                        # In fast_mode for multi-page PDFs, skip slow synchronous OCR on diagram/scanned pages
-                        # so 4 PDFs of 30+ pages become ready for chat in < 5 seconds.
-                        if fast_mode and page_count > 1:
+                        # For digital-text PDFs in fast_mode, skip slow OCR on occasional diagram pages.
+                        # For scanned/image-only PDFs, run RapidOCR on the first 25 pages so chat actually works!
+                        if fast_mode and page_count > 1 and not pdf_is_mostly_scanned:
                             ocr_text, ocr_ok, ocr_err = (
                                 "",
                                 False,
                                 "Fast ingestion skipped slow OCR on diagram/image page.",
                             )
+                        elif pdf_is_mostly_scanned and ocr_attempts_used >= max_scanned_ocr_pages:
+                            ocr_text, ocr_ok, ocr_err = (
+                                "",
+                                False,
+                                f"Scanned PDF OCR capped at first {max_scanned_ocr_pages} pages for fast indexing.",
+                            )
                         else:
+                            ocr_attempts_used += 1
                             ocr_text, ocr_ok, ocr_err = self._run_ocr(page)
                         if ocr_ok and len(_ALNUM_RE.findall(ocr_text)) >= self.min_text_chars:
                             md_text = ocr_text.strip()

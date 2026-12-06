@@ -45,11 +45,64 @@ export function getPdfUrl(docId: string): string {
   return `${API_BASE_URL}/pdf/${encodeURIComponent(docId)}`;
 }
 
+
+const BYOK_GROQ_STORAGE_KEY = "studyrag_byok_groq_key";
+const BYOK_GEMINI_STORAGE_KEY = "studyrag_byok_gemini_key";
+
+export interface ByokKeys {
+  groqKey: string;
+  geminiKey: string;
+}
+
+export interface QuotaStatus {
+  used_today: number;
+  daily_limit: number;
+  remaining: number | null;
+  using_byok: boolean;
+}
+
+export function loadByokKeys(): ByokKeys {
+  if (typeof window === "undefined") return { groqKey: "", geminiKey: "" };
+  try {
+    return {
+      groqKey: window.localStorage.getItem(BYOK_GROQ_STORAGE_KEY) || "",
+      geminiKey: window.localStorage.getItem(BYOK_GEMINI_STORAGE_KEY) || "",
+    };
+  } catch {
+    return { groqKey: "", geminiKey: "" };
+  }
+}
+
+export function saveByokKeys(keys: ByokKeys): void {
+  if (typeof window === "undefined") return;
+  try {
+    const g = keys.groqKey.trim();
+    const m = keys.geminiKey.trim();
+    if (g) window.localStorage.setItem(BYOK_GROQ_STORAGE_KEY, g);
+    else window.localStorage.removeItem(BYOK_GROQ_STORAGE_KEY);
+    if (m) window.localStorage.setItem(BYOK_GEMINI_STORAGE_KEY, m);
+    else window.localStorage.removeItem(BYOK_GEMINI_STORAGE_KEY);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function clearByokKeys(): void {
+  saveByokKeys({ groqKey: "", geminiKey: "" });
+}
+
 function buildAuthHeaders(extra?: HeadersInit): Headers {
   const headers = new Headers(extra);
   const token = loadAuthToken();
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
+  }
+  const byok = loadByokKeys();
+  if (byok.groqKey && !headers.has("X-User-Groq-Key")) {
+    headers.set("X-User-Groq-Key", byok.groqKey);
+  }
+  if (byok.geminiKey && !headers.has("X-User-Gemini-Key")) {
+    headers.set("X-User-Gemini-Key", byok.geminiKey);
   }
   return headers;
 }
@@ -787,6 +840,13 @@ export async function fetchShare(shareId: string): Promise<SharePayload> {
     { cache: "no-store" },
     { skipUnauthorizedCallback: true }
   );
+  if (!res.ok) throw new Error(await parseErrorDetail(res));
+  return res.json();
+}
+
+
+export async function fetchQuota(): Promise<QuotaStatus> {
+  const res = await apiFetch(`${API_BASE_URL}/quota`, { cache: "no-store" });
   if (!res.ok) throw new Error(await parseErrorDetail(res));
   return res.json();
 }

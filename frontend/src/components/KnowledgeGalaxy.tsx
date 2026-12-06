@@ -10,6 +10,7 @@ interface KnowledgeGalaxyProps {
   searchHits: SearchHit[];
   query: string;
   lowPower?: boolean;
+  expanded?: boolean;
   onSelectChunk?: (chunk: GalaxyChunkPoint) => void;
 }
 
@@ -353,7 +354,7 @@ export function KnowledgeGalaxy({
         </div>
       )}
 
-      <div className="relative h-[230px] sm:h-[260px] w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[#090b10]">
+      <div className={`relative w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[#090b10] ${expanded ? "h-[380px] sm:h-[460px]" : "h-[230px] sm:h-[260px]"}`}>
         {mergedPoints.length === 0 ? (
           <div className="flex h-full items-center justify-center text-xs text-slate-400">
             Upload documents to populate your 3D Knowledge Galaxy.

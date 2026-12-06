@@ -830,7 +830,7 @@ class SQLiteStore:
                 clauses.append(f"doc_id IN ({placeholders})")
                 params.extend(unique_ids)
         elif subject and subject.strip() and subject.strip().lower() != "all":
-            clauses.append("subject = ?")
+            clauses.append("LOWER(subject) = LOWER(?)")
             params.append(subject.strip())
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -1130,17 +1130,17 @@ class SQLiteStore:
                         SET subject = ?,
                             content = CASE
                                 WHEN substr(content, 1, ?) = ?
-                                THEN ? || substr(content, ? + 1)
+                                THEN ? || substr(content, ?)
                                 ELSE content
                             END
-                        WHERE subject = ? AND user_id = ?
+                        WHERE LOWER(subject) = LOWER(?) AND user_id = ?
                         """,
                         (
                             new_subject,
                             len(old_prefix),
                             old_prefix,
                             new_prefix,
-                            len(old_prefix),
+                            len(old_prefix) + 1,
                             old_subject,
                             user_id,
                         ),
@@ -1157,17 +1157,17 @@ class SQLiteStore:
                         SET subject = ?,
                             content = CASE
                                 WHEN substr(content, 1, ?) = ?
-                                THEN ? || substr(content, ? + 1)
+                                THEN ? || substr(content, ?)
                                 ELSE content
                             END
-                        WHERE subject = ?
+                        WHERE LOWER(subject) = LOWER(?)
                         """,
                         (
                             new_subject,
                             len(old_prefix),
                             old_prefix,
                             new_prefix,
-                            len(old_prefix),
+                            len(old_prefix) + 1,
                             old_subject,
                         ),
                     )
@@ -1889,6 +1889,23 @@ class SQLiteStore:
             }
             for r in rows
         ]
+
+
+    def get_daily_quota_usage(self, user_id: str) -> int:
+        """Count today's UTC LLM requests (chat, flashcards, quiz) for free-tier daily quota."""
+        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM study_activity
+                WHERE user_id = ?
+                  AND activity_type IN ('chat', 'flashcard_generate', 'quiz')
+                  AND created_at >= ?
+                """,
+                (user_id, today_prefix),
+            ).fetchone()
+        return int(row["cnt"] or 0) if row is not None else 0
 
     def get_dashboard_summary(self, user_id: str) -> dict[str, Any]:
         subjects = self.get_subject_counts(user_id=user_id)

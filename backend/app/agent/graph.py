@@ -112,6 +112,7 @@ def format_sources_xml(
     """Wrap parent passages in <source id="..." file="..." page="..."> XML tags within token budget."""
     blocks: list[str] = []
     citations: list[dict[str, Any]] = []
+    seen_citation_keys: set[tuple[str, int]] = set()
     remaining_budget = max(2000, int(max_total_chars))
     for idx, passage in enumerate(passages, start=1):
         if remaining_budget <= 120:
@@ -130,21 +131,24 @@ def format_sources_xml(
         snippet = passage.child_text.strip()
         if len(snippet) > 280:
             snippet = snippet[:277].rstrip() + "..."
-        citations.append(
-            {
-                "source_id": idx,
-                "doc_id": passage.doc_id,
-                "file_name": passage.file_name,
-                "subject": passage.subject,
-                "page_number": passage.page_number,
-                "page_numbers": passage.page_numbers,
-                "section_heading": passage.section_heading,
-                "parent_id": passage.parent_id,
-                "child_id": passage.child_id,
-                "rerank_score": passage.rerank_score,
-                "snippet": snippet,
-            }
-        )
+        cit_key = (str(passage.doc_id), int(passage.page_number))
+        if cit_key not in seen_citation_keys:
+            seen_citation_keys.add(cit_key)
+            citations.append(
+                {
+                    "source_id": idx,
+                    "doc_id": passage.doc_id,
+                    "file_name": passage.file_name,
+                    "subject": passage.subject,
+                    "page_number": passage.page_number,
+                    "page_numbers": passage.page_numbers,
+                    "section_heading": passage.section_heading,
+                    "parent_id": passage.parent_id,
+                    "child_id": passage.child_id,
+                    "rerank_score": passage.rerank_score,
+                    "snippet": snippet,
+                }
+            )
     return "\n\n".join(blocks), citations
 
 
@@ -260,7 +264,7 @@ class AgenticRAGGraph:
                     attached_chars = self.sqlite_store.get_scoped_char_count(
                         doc_ids=attached_ids, user_id=user_id
                     )
-                    if attached_chars <= self.fast_full_doc_max_chars:
+                    if 0 < attached_chars <= self.fast_full_doc_max_chars:
                         return "full_doc_loader"
                 return "query_decomposer"
 
@@ -277,7 +281,7 @@ class AgenticRAGGraph:
             scoped_chars = self.sqlite_store.get_scoped_char_count(
                 subject=target_subject, user_id=user_id
             )
-            if scoped_chars <= self.fast_full_doc_max_chars:
+            if 0 < scoped_chars <= self.fast_full_doc_max_chars:
                 return "full_doc_loader"
         return "query_decomposer"
 

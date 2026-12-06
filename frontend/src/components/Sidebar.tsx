@@ -40,7 +40,6 @@ export type WorkspaceModalKind =
   | "customize"
   | "settings";
 
-
 type ContextMenuState =
   | { kind: "subject"; key: string; x: number; y: number }
   | { kind: "chat"; key: string; x: number; y: number }

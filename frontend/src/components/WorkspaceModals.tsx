@@ -3,8 +3,11 @@
 import React, { useEffect, useState } from "react";
 import {
   Bookmark,
+  ExternalLink,
   FileText,
+  FolderOpen,
   FolderUp,
+  KeyRound,
   Loader2,
   Moon,
   RefreshCw,
@@ -15,11 +18,15 @@ import {
   X,
 } from "lucide-react";
 import { KnowledgeGalaxy } from "@/components/KnowledgeGalaxy";
-import { LibraryShelf } from "@/components/LibraryShelf";
 import {
   ACCEPTED_UPLOAD_EXTENSIONS,
+  clearByokKeys,
   fetchGalaxyChunks,
+  fetchQuota,
+  loadByokKeys,
+  saveByokKeys,
   searchTest,
+  type QuotaStatus,
 } from "@/lib/api";
 import type { WorkspaceModalKind } from "@/components/Sidebar";
 import type {
@@ -68,8 +75,16 @@ export function WorkspaceModals({
   if (!activeModal) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
-      <div className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
+    <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm ${activeModal === "inspector" ? "p-2 sm:p-4" : "p-4"}`}>
+      <div
+        className={`flex flex-col overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl ${
+          activeModal === "inspector"
+            ? "h-[94vh] w-[96vw] max-w-[1600px]"
+            : activeModal === "library"
+              ? "max-h-[90vh] w-full max-w-4xl"
+              : "max-h-[88vh] w-full max-w-3xl"
+        }`}
+      >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
           <h2 className="font-serif-display text-xl font-normal text-[var(--text-primary)]">
             {activeModal === "library" && "Document Library"}
@@ -93,7 +108,6 @@ export function WorkspaceModals({
               documents={documents}
               subjects={subjects}
               activeSubject={activeSubject}
-              lowPower3D={preferences.lowPower3D}
               onUploadFiles={onUploadFiles}
               onDeleteDocument={onDeleteDocument}
               onOpenPdf={(doc) => {
@@ -175,7 +189,6 @@ function PdfLibraryView({
   documents,
   subjects,
   activeSubject,
-  lowPower3D,
   onUploadFiles,
   onDeleteDocument,
   onOpenPdf,
@@ -183,7 +196,6 @@ function PdfLibraryView({
   documents: DocumentItem[];
   subjects: string[];
   activeSubject: string | null;
-  lowPower3D?: boolean;
   onUploadFiles: (files: FileList, subject: string) => Promise<void>;
   onDeleteDocument: (docId: string) => Promise<void>;
   onOpenPdf: (doc: DocumentItem) => void;
@@ -333,18 +345,12 @@ function PdfLibraryView({
         </div>
       )}
 
-      {/* 3D Perspective Subject Library Shelf */}
-      <div>
-        <h3 className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)] mb-2.5">
-          3D Subject Library Shelf ({documents.length})
-        </h3>
-        <LibraryShelf
-          documents={documents}
-          lowPower={lowPower3D}
-          onOpenPdf={onOpenPdf}
-          onDeleteDocument={onDeleteDocument}
-        />
-      </div>
+      {/* Subject-Grouped Document List */}
+      <SubjectGroupedLibrary
+        documents={documents}
+        onOpenPdf={onOpenPdf}
+        onDeleteDocument={onDeleteDocument}
+      />
     </div>
   );
 }
@@ -454,12 +460,14 @@ function SearchInspectorView({
             onChange={(e) => setDocId(e.target.value)}
             className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:border-[#3B82F6] focus:outline-none"
           >
-            <option value="">All Documents</option>
-            {documents.map((d) => (
-              <option key={d.doc_id} value={d.doc_id}>
-                {d.file_name}
-              </option>
-            ))}
+            <option value="">All Documents ({documents.filter((d) => !subject || d.subject.toLowerCase() === subject.toLowerCase()).length})</option>
+            {documents
+              .filter((d) => !subject || d.subject.toLowerCase() === subject.toLowerCase())
+              .map((d) => (
+                <option key={d.doc_id} value={d.doc_id}>
+                  {d.file_name} ({d.subject})
+                </option>
+              ))}
           </select>
         </div>
       </form>
@@ -488,51 +496,78 @@ function SearchInspectorView({
         searchHits={results}
         query={query}
         lowPower={lowPower3D}
+        expanded
         onSelectChunk={onOpenChunk}
       />
 
-      <div className="space-y-3">
-        {results.map((hit, idx) => (
-          <div
-            key={hit.child_id}
-            className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-              <div className="flex items-center gap-2">
-                <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
-                  #{idx + 1}
-                </span>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        {results.map((hit, idx) => {
+          const cleanText = hit.child_text
+            .replace(/^\[[^\]]+\]\s*/g, "")
+            .trim();
+          const relevancePct = Math.min(
+            99,
+            Math.max(45, Math.round((hit.rrf_score / 0.033) * 100))
+          );
+          return (
+            <div
+              key={hit.child_id}
+              className="flex flex-col justify-between rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-4 hover:border-[var(--accent-blue)]/50 transition-colors"
+            >
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded-full bg-[var(--accent-blue)]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--accent-blue)]">
+                      #{idx + 1}
+                    </span>
+                    <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)]">
+                      {hit.subject}
+                    </span>
+                    <span className="text-xs font-medium text-[var(--text-primary)] truncate max-w-[220px]">
+                      {hit.file_name}
+                    </span>
+                    <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+                      p. {hit.page_number}
+                    </span>
+                  </div>
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
+                    {relevancePct}% match
+                  </span>
+                </div>
+
+                {hit.heading && hit.heading !== "General" && (
+                  <p className="text-xs font-semibold text-[var(--text-primary)] mb-1">
+                    {hit.heading}
+                  </p>
+                )}
+
+                <p className="text-xs leading-relaxed text-[var(--text-muted)] line-clamp-5 whitespace-pre-line">
+                  {cleanText}
+                </p>
+              </div>
+
+              <div className="mt-3 pt-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
+                <div className="font-mono-code flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
+                  <span>RRF {hit.rrf_score.toFixed(4)}</span>
+                  {hit.dense_score !== null && (
+                    <span>· Dense {hit.dense_score.toFixed(2)}</span>
+                  )}
+                  {hit.bm25_score !== null && (
+                    <span>· BM25 {hit.bm25_score.toFixed(1)}</span>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() => onOpenHit(hit)}
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-pill)] bg-[var(--bg-pill)] px-2 py-0.5 text-xs font-medium text-[var(--text-pill)] hover:border-[var(--border-pill-hover)] hover:text-[var(--text-pill-hover)] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-blue)]/15 px-2.5 py-1 text-xs font-medium text-[var(--accent-blue)] hover:bg-[var(--accent-blue)]/25 transition-colors cursor-pointer"
                 >
-                  <FileText className="h-3 w-3 opacity-75" />
-                  <span>
-                    {hit.file_name} · p. {hit.page_number}
-                  </span>
+                  <FileText className="h-3 w-3" />
+                  <span>Open Page</span>
                 </button>
-                <span className="text-xs text-[var(--text-muted)]">
-                  {hit.heading}
-                </span>
-              </div>
-
-              <div className="font-mono-code flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                <span>RRF: {hit.rrf_score.toFixed(4)}</span>
-                {hit.dense_score !== null && (
-                  <span>Dense: {hit.dense_score.toFixed(3)}</span>
-                )}
-                {hit.bm25_score !== null && (
-                  <span>BM25: {hit.bm25_score.toFixed(2)}</span>
-                )}
               </div>
             </div>
-
-            <p className="text-xs leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
-              {hit.child_text}
-            </p>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
@@ -724,6 +759,151 @@ function CustomizeView({
   );
 }
 
+function SubjectGroupedLibrary({
+  documents,
+  onOpenPdf,
+  onDeleteDocument,
+}: {
+  documents: DocumentItem[];
+  onOpenPdf: (doc: DocumentItem) => void;
+  onDeleteDocument: (docId: string) => Promise<void>;
+}) {
+  const [filterSubject, setFilterSubject] = useState<string>("ALL");
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const grouped = React.useMemo(() => {
+    const map = new Map<string, DocumentItem[]>();
+    for (const d of documents) {
+      const subj = (d.subject || "General").trim() || "General";
+      const list = map.get(subj) || [];
+      list.push(d);
+      map.set(subj, list);
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [documents]);
+
+  const visibleGroups =
+    filterSubject === "ALL"
+      ? grouped
+      : grouped.filter(([subj]) => subj === filterSubject);
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
+          Uploaded Study Materials ({documents.length})
+        </h3>
+        {grouped.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setFilterSubject("ALL")}
+              className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                filterSubject === "ALL"
+                  ? "bg-[var(--accent-blue)] text-white"
+                  : "border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              All ({documents.length})
+            </button>
+            {grouped.map(([subj, docs]) => (
+              <button
+                key={subj}
+                type="button"
+                onClick={() => setFilterSubject(subj)}
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                  filterSubject === subj
+                    ? "bg-[var(--accent-blue)] text-white"
+                    : "border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {subj} ({docs.length})
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {documents.length === 0 ? (
+        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 py-8 text-center text-xs text-[var(--text-muted)]">
+          No documents uploaded yet. Pick a Destination Subject Folder above and drop your PDFs.
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {visibleGroups.map(([subj, docs]) => (
+            <div
+              key={subj}
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 overflow-hidden"
+            >
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3.5 py-2">
+                <div className="flex items-center gap-2">
+                  <FolderOpen className="h-4 w-4 text-[var(--accent-blue)]" />
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    {subj}
+                  </span>
+                </div>
+                <span className="rounded-full bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                  {docs.length} file{docs.length === 1 ? "" : "s"}
+                </span>
+              </div>
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {docs.map((doc) => (
+                  <div
+                    key={doc.doc_id}
+                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-[var(--bg-surface-hover)]/40 transition-colors"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <FileText className="h-4 w-4 shrink-0 text-[var(--accent-coral)]" />
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-medium text-[var(--text-primary)]">
+                          {doc.file_name}
+                        </p>
+                        <p className="text-[11px] text-[var(--text-muted)]">
+                          {doc.page_count} page{doc.page_count === 1 ? "" : "s"} ·{" "}
+                          {doc.indexed_vectors ? "Hybrid Ready" : "BM25 Ready"}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onOpenPdf(doc)}
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-blue)] hover:text-[var(--accent-blue)] transition-colors cursor-pointer"
+                      >
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingId === doc.doc_id}
+                        onClick={async () => {
+                          setDeletingId(doc.doc_id);
+                          try {
+                            await onDeleteDocument(doc.doc_id);
+                          } finally {
+                            setDeletingId(null);
+                          }
+                        }}
+                        title="Delete document"
+                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400 transition-colors cursor-pointer disabled:opacity-40"
+                      >
+                        {deletingId === doc.doc_id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function SettingsHealthView({
   health,
   onRefreshHealth,
@@ -732,11 +912,47 @@ function SettingsHealthView({
   onRefreshHealth: () => Promise<void>;
 }) {
   const [refreshing, setRefreshing] = useState(false);
+  const [groqKey, setGroqKey] = useState(() => loadByokKeys().groqKey);
+  const [geminiKey, setGeminiKey] = useState(() => loadByokKeys().geminiKey);
+  const [byokSavedMsg, setByokSavedMsg] = useState<string | null>(null);
+  const [quota, setQuota] = useState<QuotaStatus | null>(null);
+
+  const loadQuotaStatus = React.useCallback(async () => {
+    try {
+      const q = await fetchQuota();
+      setQuota(q);
+    } catch {
+      setQuota(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadQuotaStatus();
+  }, [loadQuotaStatus]);
+
+  const handleSaveByok = async (e: React.FormEvent) => {
+    e.preventDefault();
+    saveByokKeys({ groqKey, geminiKey });
+    setByokSavedMsg(
+      groqKey.trim() || geminiKey.trim()
+        ? "Saved in your browser! Your requests now run on your own API key (Unlimited)."
+        : "Cleared custom keys. Using shared free quota (20/day)."
+    );
+    await loadQuotaStatus();
+  };
+
+  const handleClearByok = async () => {
+    clearByokKeys();
+    setGroqKey("");
+    setGeminiKey("");
+    setByokSavedMsg("Cleared custom keys. Using shared free quota (20/day).");
+    await loadQuotaStatus();
+  };
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
-      await onRefreshHealth();
+      await Promise.allSettled([onRefreshHealth(), loadQuotaStatus()]);
     } finally {
       setRefreshing(false);
     }
@@ -754,6 +970,112 @@ function SettingsHealthView({
 
   return (
     <div className="space-y-4">
+      {/* BYOK (Bring Your Own API Key) + Daily Free Quota */}
+      <form
+        onSubmit={handleSaveByok}
+        className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-4 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-sm font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+              <KeyRound className="h-4 w-4 text-[var(--accent-blue)]" />
+              <span>Bring Your Own API Key (BYOK — Zero-Cost Unlimited)</span>
+            </p>
+            <p className="text-xs text-[var(--text-muted)]">
+              Keys stay only in your browser and are sent securely per request — never stored in the server database.
+            </p>
+          </div>
+          {quota && (
+            <span
+              className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                quota.using_byok
+                  ? "bg-emerald-500/15 text-emerald-400"
+                  : "bg-amber-500/15 text-amber-300"
+              }`}
+            >
+              {quota.using_byok
+                ? "Using Your Key · Unlimited"
+                : `Free Quota: ${quota.used_today} / ${quota.daily_limit} today`}
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-[11px] font-medium text-[var(--text-muted)]">
+                Groq API Key (Free)
+              </label>
+              <a
+                href="https://console.groq.com/keys"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-0.5 text-[11px] text-[var(--accent-blue)] hover:underline"
+              >
+                <span>Get free key</span>
+                <ExternalLink className="h-2.5 w-2.5" />
+              </a>
+            </div>
+            <input
+              type="password"
+              value={groqKey}
+              onChange={(e) => setGroqKey(e.target.value)}
+              placeholder="gsk_..."
+              autoComplete="off"
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-blue)] focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-[11px] font-medium text-[var(--text-muted)]">
+                Gemini API Key (Free)
+              </label>
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-0.5 text-[11px] text-[var(--accent-blue)] hover:underline"
+              >
+                <span>Get free key</span>
+                <ExternalLink className="h-2.5 w-2.5" />
+              </a>
+            </div>
+            <input
+              type="password"
+              value={geminiKey}
+              onChange={(e) => setGeminiKey(e.target.value)}
+              placeholder="AIza..."
+              autoComplete="off"
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-blue)] focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div className="flex items-center gap-2">
+            <button
+              type="submit"
+              className="rounded-xl bg-[var(--accent-blue)] px-3.5 py-1.5 text-xs font-medium text-white hover:opacity-90 cursor-pointer"
+            >
+              Save Keys
+            </button>
+            {(groqKey || geminiKey) && (
+              <button
+                type="button"
+                onClick={handleClearByok}
+                className="rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                Clear Keys
+              </button>
+            )}
+          </div>
+          {byokSavedMsg && (
+            <span className="text-[11px] text-emerald-400">{byokSavedMsg}</span>
+          )}
+        </div>
+      </form>
+
       <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-4 space-y-3">
         <div className="flex items-center justify-between">
           <div>
