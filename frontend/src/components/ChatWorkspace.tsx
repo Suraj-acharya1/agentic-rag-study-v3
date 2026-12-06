@@ -63,6 +63,7 @@ interface ChatWorkspaceProps {
   onCreateShareLink: () => Promise<void>;
   uploadJobs: UploadJobStatus[];
   attachedDocs: DocumentItem[];
+  onAttachLibraryDoc: (doc: DocumentItem) => void;
   onOpenAttachedDoc: (doc: DocumentItem) => void;
   onRemoveAttachedDoc: (docId: string) => void;
   onOpenLibrary: () => void;
@@ -368,6 +369,7 @@ export function ChatWorkspace({
   onCreateShareLink,
   uploadJobs,
   attachedDocs,
+  onAttachLibraryDoc,
   onOpenAttachedDoc,
   onRemoveAttachedDoc,
   onOpenLibrary,
@@ -653,6 +655,8 @@ export function ChatWorkspace({
             onQuizActiveDocs={onQuizActiveDocs}
             hasActiveDocs={hasActiveDocs}
             attachedDocs={attachedDocs}
+            libraryDocs={documents}
+            onAttachLibraryDoc={onAttachLibraryDoc}
             onOpenAttachedDoc={onOpenAttachedDoc}
             onRemoveAttachedDoc={onRemoveAttachedDoc}
             menuDirection="down"
@@ -830,6 +834,8 @@ export function ChatWorkspace({
               onQuizActiveDocs={onQuizActiveDocs}
               hasActiveDocs={hasActiveDocs}
               attachedDocs={attachedDocs}
+              libraryDocs={documents}
+              onAttachLibraryDoc={onAttachLibraryDoc}
               onOpenAttachedDoc={onOpenAttachedDoc}
               onRemoveAttachedDoc={onRemoveAttachedDoc}
               menuDirection="up"

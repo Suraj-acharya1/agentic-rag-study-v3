@@ -83,6 +83,8 @@ from app.agent.llm_router import (
     has_request_byok_keys,
     reset_request_byok_keys,
     set_request_byok_keys,
+    _is_configured_key,
+    sanitize_error_message,
 )
 from app.config import Settings
 from app.db.sqlite_store import SQLiteStore
@@ -1161,27 +1163,6 @@ def create_app(
             stage1_done = True
 
             # Mark immediately ready_bm25 so user can chat in <0.5s while Qdrant embeds run in background
-            # Persist raw PDF to Supabase Storage BEFORE marking ready so PDF Viewer works immediately
-            sb_storage: SupabaseStorageClient = app.state.supabase_storage
-            if sb_storage.enabled and file_path.exists():
-                try:
-                    raw_bytes = await asyncio.to_thread(file_path.read_bytes)
-                    ext_mime = MIME_BY_EXTENSION.get(file_path.suffix.lower(), "application/octet-stream")
-                    storage_obj = await asyncio.to_thread(
-                        sb_storage.upload_bytes,
-                        user_id=user_id,
-                        doc_id=doc_id,
-                        file_name=original_name,
-                        data=raw_bytes,
-                        content_type=ext_mime,
-                    )
-                    if storage_obj:
-                        store.update_document_storage_path(doc_id, storage_obj, user_id=user_id)
-                    else:
-                        logger.warning("Stage 1 Supabase Storage upload returned None for %s", doc_id)
-                except Exception as sb_exc:
-                    logger.warning("Stage 1 Supabase Storage upload error for %s: %s", doc_id, sb_exc)
-
             _publish_job_update(
                 job_id,
                 {
@@ -1235,6 +1216,26 @@ def create_app(
         # Stage 2 runs non-blocking with strict try/except/finally so UI "Indexing..." never hangs
         stage2_ok = False
         stage2_err: Optional[str] = None
+        # Persist raw PDF to Supabase Storage concurrently in background (doesn't slow down Stage 1!)
+        sb_storage: SupabaseStorageClient = app.state.supabase_storage
+        if sb_storage.enabled and file_path.exists():
+            async def _persist_to_supabase_storage() -> None:
+                try:
+                    raw_bytes = await asyncio.to_thread(file_path.read_bytes)
+                    ext_mime = MIME_BY_EXTENSION.get(file_path.suffix.lower(), "application/octet-stream")
+                    storage_obj = await asyncio.to_thread(
+                        sb_storage.upload_bytes,
+                        user_id=user_id,
+                        doc_id=doc_id,
+                        file_name=original_name,
+                        data=raw_bytes,
+                        content_type=ext_mime,
+                    )
+                    if storage_obj:
+                        store.update_document_storage_path(doc_id, storage_obj, user_id=user_id)
+                except Exception as sb_exc:
+                    logger.warning("Background Supabase Storage upload failed for %s: %s", doc_id, sb_exc)
+            asyncio.create_task(_persist_to_supabase_storage())
 
         try:
             await asyncio.to_thread(

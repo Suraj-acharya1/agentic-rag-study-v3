@@ -215,22 +215,14 @@ class PDFParser:
                     if has_images or has_drawings:
                         is_scanned = True
                         scanned_pages.append(page_number)
-                        # For digital-text PDFs in fast_mode, skip slow OCR on occasional diagram pages.
-                        # For scanned/image-only PDFs, run RapidOCR on the first 25 pages so chat actually works!
-                        if fast_mode and page_count > 1 and not pdf_is_mostly_scanned:
+                        # In fast_mode for multi-page PDFs, skip slow synchronous CPU OCR so uploads finish in 2-5s.
+                        if fast_mode and page_count > 1:
                             ocr_text, ocr_ok, ocr_err = (
                                 "",
                                 False,
                                 "Fast ingestion skipped slow OCR on diagram/image page.",
                             )
-                        elif pdf_is_mostly_scanned and ocr_attempts_used >= max_scanned_ocr_pages:
-                            ocr_text, ocr_ok, ocr_err = (
-                                "",
-                                False,
-                                f"Scanned PDF OCR capped at first {max_scanned_ocr_pages} pages for fast indexing.",
-                            )
                         else:
-                            ocr_attempts_used += 1
                             ocr_text, ocr_ok, ocr_err = self._run_ocr(page)
                         if ocr_ok and len(_ALNUM_RE.findall(ocr_text)) >= self.min_text_chars:
                             md_text = ocr_text.strip()

@@ -121,17 +121,22 @@ class SupabaseStorageClient:
         if not self.enabled or not object_path:
             return None
         clean_path = object_path.lstrip("/")
-        url = f"{self.supabase_url}/storage/v1/object/{self.bucket}/{clean_path}"
+        urls = [
+            f"{self.supabase_url}/storage/v1/object/authenticated/{self.bucket}/{clean_path}",
+            f"{self.supabase_url}/storage/v1/object/{self.bucket}/{clean_path}",
+        ]
         try:
             with httpx.Client(timeout=self.timeout) as client:
-                resp = client.get(url, headers=self._headers())
-                if resp.status_code == 200:
-                    return resp.content
-                logger.warning(
-                    "Supabase Storage download HTTP %s for %s",
-                    resp.status_code,
-                    clean_path,
-                )
+                for url in urls:
+                    resp = client.get(url, headers=self._headers())
+                    if resp.status_code == 200:
+                        return resp.content
+                    logger.warning(
+                        "Supabase Storage download HTTP %s for %s (%s)",
+                        resp.status_code,
+                        clean_path,
+                        url,
+                    )
         except Exception as exc:
             logger.warning("Supabase Storage download failed for %s: %s", clean_path, exc)
         return None

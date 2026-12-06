@@ -1528,6 +1528,15 @@ export default function HomePage() {
             onCreateShareLink={handleCreateShareLink}
             uploadJobs={uploadJobs}
             attachedDocs={attachedDocs}
+            onAttachLibraryDoc={(doc) => {
+              setAttachedDocs((prev) =>
+                prev.some((d) => d.doc_id === doc.doc_id) ? prev : [...prev, doc]
+              );
+              if (doc.subject && !activeSubject) {
+                setActiveSubject(doc.subject);
+              }
+              showToast(`Attached ${doc.file_name} from Library`, "success");
+            }}
             onOpenAttachedDoc={(doc) => {
               setActivePdfTarget({
                 doc_id: doc.doc_id,

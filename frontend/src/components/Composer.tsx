@@ -42,6 +42,8 @@ interface ComposerProps {
   onQuizActiveDocs: () => void;
   hasActiveDocs: boolean;
   attachedDocs?: DocumentItem[];
+  libraryDocs?: DocumentItem[];
+  onAttachLibraryDoc?: (doc: DocumentItem) => void;
   onOpenAttachedDoc?: (doc: DocumentItem) => void;
   onRemoveAttachedDoc?: (docId: string) => void;
   menuDirection?: "up" | "down";
@@ -73,12 +75,15 @@ export function Composer({
   onQuizActiveDocs,
   hasActiveDocs,
   attachedDocs = [],
+  libraryDocs = [],
+  onAttachLibraryDoc,
   onOpenAttachedDoc,
   onRemoveAttachedDoc,
   menuDirection = "up",
 }: ComposerProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+  const [libPickerOpen, setLibPickerOpen] = useState(false);
   const [uploadSubject, setUploadSubject] = useState(
     activeSubject && activeSubject.toLowerCase() !== "string"
       ? activeSubject
@@ -455,6 +460,84 @@ export function Composer({
               </div>
             )}
           </div>
+
+          {/* Quick Pick Already-Uploaded Library PDF (No Re-Upload Needed) */}
+          {libraryDocs.length > 0 && onAttachLibraryDoc && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setLibPickerOpen((prev) => !prev);
+                  setMenuOpen(false);
+                  setModelOpen(false);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-muted)] hover:border-[var(--accent-blue)]/50 hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                title="Pick an already-uploaded PDF from your Library without re-uploading"
+              >
+                <FileText className="h-3.5 w-3.5 text-[var(--accent-blue)]" />
+                <span className="hidden sm:inline">Library PDFs</span>
+                <ChevronDown className="h-3 w-3" />
+              </button>
+
+              {libPickerOpen && (
+                <div
+                  className={`absolute left-0 z-40 w-72 max-h-72 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 ${
+                    menuDirection === "down" ? "top-10" : "bottom-10"
+                  }`}
+                  style={{ boxShadow: "var(--shadow-popover)" }}
+                >
+                  <div className="flex items-center justify-between px-2 pb-1.5 mb-1 border-b border-[var(--border-subtle)]">
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                      {activeSubject ? `${activeSubject} PDFs` : "All Library PDFs"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLibPickerOpen(false)}
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {(() => {
+                    const scoped = activeSubject
+                      ? libraryDocs.filter(
+                          (d) => d.subject.toLowerCase() === activeSubject.toLowerCase()
+                        )
+                      : libraryDocs;
+                    const list = scoped.length > 0 ? scoped : libraryDocs;
+                    return list.map((doc) => {
+                      const alreadyAttached = attachedDocs.some((a) => a.doc_id === doc.doc_id);
+                      return (
+                        <button
+                          key={doc.doc_id}
+                          type="button"
+                          onClick={() => {
+                            onAttachLibraryDoc(doc);
+                            setLibPickerOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
+                            alreadyAttached
+                              ? "bg-[var(--accent-blue)]/12 text-[var(--accent-blue)]"
+                              : "text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate font-medium">{doc.file_name}</p>
+                            <p className="text-[10px] text-[var(--text-muted)]">
+                              {doc.subject} · {doc.page_count}p
+                            </p>
+                          </div>
+                          {alreadyAttached && (
+                            <span className="shrink-0 text-[10px] font-medium">Attached</span>
+                          )}
+                        </button>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Right Model/Mode dropdown + Send/Stop */}
           <div className="flex items-center gap-2">
