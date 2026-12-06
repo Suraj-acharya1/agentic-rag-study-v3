@@ -80,8 +80,9 @@ from app.agent.llm_router import (
     LLMMode,
     LLMRouter,
     ProviderPreference,
-    _is_configured_key,
-    sanitize_error_message,
+    has_request_byok_keys,
+    reset_request_byok_keys,
+    set_request_byok_keys,
 )
 from app.config import Settings
 from app.db.sqlite_store import SQLiteStore

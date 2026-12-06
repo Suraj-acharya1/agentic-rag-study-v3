@@ -51,8 +51,9 @@ export function KnowledgeGalaxy({
   searchHits,
   query,
   lowPower,
+  expanded = false,
   onSelectChunk,
-}: KnowledgeGalaxyProps) {
+}: KnowledgeGalaxyProps){
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const autoLowPower = useLowPower3D(lowPower);
 
