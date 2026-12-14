@@ -524,6 +524,7 @@ def test_health_and_delete_document_cleanup(tmp_path: Path) -> None:
         groq_api_key="gsk-test",
         gemini_api_key=None,
         auth_required=False,
+        enable_api_docs=True,  # this test inspects /openapi.json (disabled by default)
     )
     app = create_app(
         settings=settings,

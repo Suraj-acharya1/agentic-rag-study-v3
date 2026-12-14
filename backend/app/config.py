@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     sqlite_path: Optional[Path] = None
     pdf_storage_dir: Optional[Path] = None
 
+    # Interactive API docs / OpenAPI schema are disabled in production (set ENABLE_API_DOCS=true locally).
+    enable_api_docs: bool = False
+
     auth_required: bool = True
     jwt_secret: Optional[str] = None
     jwt_expire_hours: int = 24

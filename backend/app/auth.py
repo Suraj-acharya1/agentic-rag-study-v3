@@ -335,9 +335,10 @@ def resolve_jwt_secret(
         if stored:
             return stored
 
-    logger.warning(
-        "JWT_SECRET env var is not set; deriving deterministic fallback signing key. "
-        "Set JWT_SECRET in your environment for production deployments."
+    logger.error(
+        "SECURITY: JWT_SECRET is not set; deriving the session signing key from other secrets "
+        "(API keys). Set a long random JWT_SECRET in production - note that sessions are "
+        "invalidated whenever those API keys are rotated."
     )
     seed_material = (fallback_seed or os.environ.get("QDRANT_API_KEY") or os.environ.get("GEMINI_API_KEY") or str(data_dir)).strip()
     derived = hashlib.sha256(

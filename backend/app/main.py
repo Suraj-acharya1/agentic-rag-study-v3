@@ -664,11 +664,15 @@ def create_app(
         default_limits=[cfg.rate_limit_default],
     )
 
+    docs_on = bool(cfg.enable_api_docs)
     app = FastAPI(
         title="Agentic RAG Study Backend",
         version="0.3.0",
         description="Upgrade Sprint 2: Multi-User Auth, Isolated Per-User RAG, Dashboard & Mobile PWA",
         lifespan=lifespan,
+        docs_url="/docs" if docs_on else None,
+        redoc_url="/redoc" if docs_on else None,
+        openapi_url="/openapi.json" if docs_on else None,
     )
     app.state.limiter = limiter
     app.state.rate_limit_key = _rate_limit_key
@@ -686,10 +690,23 @@ def create_app(
             exc,
             secrets=(cfg.gemini_api_key, cfg.groq_api_key, cfg.qdrant_api_key),
         )
+        # Keep details in the server log; clients only get a reference id.
+        ref = uuid.uuid4().hex[:10]
+        logger.error("Unhandled error [%s] %s %s: %s", ref, request.method, request.url.path, safe)
         return JSONResponse(
             status_code=500,
-            content={"detail": f"Internal server error: {safe}"},
+            content={"detail": f"Internal server error. Reference: {ref}"},
         )
+
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        path = request.url.path
+        if path.startswith("/auth/") or path in ("/quota", "/dashboard"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     app.add_middleware(SlowAPIMiddleware)
     app.add_middleware(
@@ -747,7 +764,12 @@ def create_app(
         response: Response,
         token: str,
         remember_me: bool,
+        request: Optional[Request] = None,
     ) -> None:
+        is_https = False
+        if request is not None:
+            proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+            is_https = proto.split(",")[0].strip().lower() == "https"
         max_age = (
             cfg.jwt_remember_days * 86400
             if remember_me
@@ -757,6 +779,7 @@ def create_app(
             key=SESSION_COOKIE_NAME,
             value=token,
             httponly=True,
+            secure=is_https,
             samesite="lax",
             max_age=max_age,
             path="/",
@@ -826,7 +849,7 @@ def create_app(
             hours=0 if payload.remember_me else cfg.jwt_expire_hours,
         )
         token = create_access_token(auth_user, app.state.jwt_secret, ttl)
-        _set_auth_cookie(response, token, payload.remember_me)
+        _set_auth_cookie(response, token, payload.remember_me, request)
         return AuthSessionResponse(
             access_token=token,
             user=AuthUserResponse(
@@ -887,7 +910,7 @@ def create_app(
             hours=0 if payload.remember_me else cfg.jwt_expire_hours,
         )
         token = create_access_token(auth_user, app.state.jwt_secret, ttl)
-        _set_auth_cookie(response, token, payload.remember_me)
+        _set_auth_cookie(response, token, payload.remember_me, request)
         return AuthSessionResponse(
             access_token=token,
             user=AuthUserResponse(
@@ -1361,6 +1384,7 @@ def create_app(
 
     @app.post("/upload")
     async def upload_pdf(
+        request: Request,
         file: UploadFile = File(...),
         subject: str = Form(...),
         background: bool = Form(default=False),
@@ -1384,28 +1408,53 @@ def create_app(
                 ),
             )
 
-        raw_bytes = await file.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
         max_bytes = max(1, int(app.state.settings.max_upload_mb)) * 1024 * 1024
-        if len(raw_bytes) > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"File exceeds maximum upload size of {app.state.settings.max_upload_mb} MB.",
-            )
+        too_large = HTTPException(
+            status_code=413,
+            detail=f"File exceeds maximum upload size of {app.state.settings.max_upload_mb} MB.",
+        )
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > max_bytes + 1024 * 1024:
+            raise too_large  # reject before reading the body
 
-        if ext == ".pdf" and not raw_bytes.lstrip().startswith(b"%PDF-"):
-            raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+        # Stream to disk in 1 MB chunks instead of holding the whole file in RAM
+        # (a 100 MB upload previously needed 100 MB+ of memory on a small instance).
+        doc_id = str(uuid.uuid4())
+        stored_path = app.state.settings.resolved_pdf_storage_dir / f"{doc_id}{ext}"
+        stored_path.parent.mkdir(parents=True, exist_ok=True)
+        total_bytes = 0
+        head = b""
+        hasher = hashlib.sha256()
+        try:
+            with stored_path.open("wb") as out:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    if not head:
+                        head = chunk[:1024]
+                    total_bytes += len(chunk)
+                    hasher.update(chunk)
+                    if total_bytes > max_bytes:
+                        raise too_large
+                    await asyncio.to_thread(out.write, chunk)
+            if total_bytes == 0:
+                raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+            if ext == ".pdf" and not head.lstrip().startswith(b"%PDF-"):
+                raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+        except BaseException:
+            stored_path.unlink(missing_ok=True)
+            raise
 
         # Duplicate detection: the same file re-uploaded into the same subject reuses the
         # existing document instead of re-embedding it and creating duplicate citations.
-        content_hash = hashlib.sha256(raw_bytes).hexdigest()
+        content_hash = hasher.hexdigest()
         dup_store: SQLiteStore = app.state.store
         duplicate = dup_store.find_duplicate_document(
             user_id=user.user_id, subject=clean_subject, content_hash=content_hash
         )
         if duplicate is not None:
+            stored_path.unlink(missing_ok=True)  # already stored; drop the redundant copy
             dup_parents = dup_store.list_parent_chunks(doc_id=duplicate.doc_id, user_id=user.user_id)
             dup_children = dup_store.list_child_chunks(doc_id=duplicate.doc_id, user_id=user.user_id)
             dup_result = {
@@ -1450,6 +1499,7 @@ def create_app(
             user_id=user.user_id, subject=clean_subject, content_hash=content_hash
         )
         if inflight_doc_id:
+            stored_path.unlink(missing_ok=True)  # identical upload already in progress
             running = next(
                 (
                     j
@@ -1467,10 +1517,6 @@ def create_app(
                 status_code=409,
                 detail="This file is already being uploaded and processed. Please wait a moment.",
             )
-
-        doc_id = str(uuid.uuid4())
-        stored_path = app.state.settings.resolved_pdf_storage_dir / f"{doc_id}{ext}"
-        stored_path.write_bytes(raw_bytes)
         dup_store.register_upload_hash(
             user_id=user.user_id, subject=clean_subject, content_hash=content_hash, doc_id=doc_id
         )
@@ -1821,8 +1867,11 @@ def create_app(
             filename=doc.file_name,
             content_disposition_type="inline",
             headers={
-                "X-Frame-Options": "ALLOWALL",
-                "Content-Security-Policy": "frame-ancestors 'self' http://localhost:3000 http://127.0.0.1:3000 *",
+                # Only the app's own origins may frame a document (the UI loads it as a blob: URL).
+                "Content-Security-Policy": "frame-ancestors 'self' "
+                + " ".join(app.state.settings.parsed_allowed_origins),
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
             },
         )
 
@@ -2398,8 +2447,14 @@ def create_app(
             "using_byok": using_byok,
         }
 
-    @app.get("/health", response_model=HealthResponse)
-    async def health_check() -> HealthResponse:
+    @app.get("/health", response_model=None)
+    async def health_check(request: Request) -> Any:
+        # Anonymous callers (uptime monitors, Render health checks) only learn that the
+        # service is up. Deployment details are returned to signed-in users only.
+        try:
+            get_current_user(request)
+        except HTTPException:
+            return {"status": "ok"}
         store: SQLiteStore = app.state.store
         indexer: HybridIndexer = app.state.indexer
         cfg_state: Settings = app.state.settings
@@ -2429,6 +2484,9 @@ def create_app(
                 ),
                 "is_cloud_deployment": bool(
                     os.getenv("RENDER") or os.getenv("RAILWAY_ENVIRONMENT")
+                ),
+                "jwt_secret_configured": bool(
+                    (cfg_state.jwt_secret or os.getenv("JWT_SECRET") or "").strip()
                 ),
                 "database_mode": "supabase_postgres" if store.is_postgres else "sqlite",
                 "supabase_storage_configured": bool(app.state.supabase_storage.enabled),
