@@ -240,6 +240,7 @@ export function Composer({
           ref={textareaRef}
           rows={1}
           value={value}
+          maxLength={4000}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={

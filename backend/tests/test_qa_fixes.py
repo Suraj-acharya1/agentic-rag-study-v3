@@ -291,3 +291,90 @@ def test_refusal_detection_drops_citations() -> None:
     assert not _is_refusal("The Calvin cycle occurs in the stroma [1].")
     assert not _is_refusal("I can't tell from the intro, but the stroma hosts it [1].")
     assert not _is_refusal("Sorry-style opening but long " + "x" * 300)
+
+
+# ── review follow-ups ───────────────────────────────────────────────────────────
+def test_long_history_items_are_truncated_not_rejected() -> None:
+    long_answer = "x" * 20_000
+    req = ChatRequest(message="next question", history=[{"role": "assistant", "content": long_answer}])
+    assert len(req.history[0].content) == 8000  # shortened, so the follow-up still works
+
+
+def _fake_request(headers: dict[str, str], peer: str = "10.0.0.1"):
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        "client": (peer, 1234),
+    }
+    return Request(scope)
+
+
+def test_rate_limit_key_ignores_spoofable_forwarded_for(client: TestClient, monkeypatch) -> None:
+    key = client.app.state.rate_limit_key
+    monkeypatch.setenv("RENDER", "true")
+    # X-Forwarded-For is client-controlled and must never decide the bucket.
+    assert key(_fake_request({"X-Forwarded-For": "6.6.6.6, 1.1.1.1"})) == "10.0.0.1"
+    # Cloudflare's header is trusted on Render.
+    assert key(_fake_request({"CF-Connecting-IP": "203.0.113.9", "X-Forwarded-For": "6.6.6.6"})) == "203.0.113.9"
+    monkeypatch.delenv("RENDER")
+    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    assert key(_fake_request({"CF-Connecting-IP": "203.0.113.9"})) == "10.0.0.1"  # not behind a trusted proxy
+
+
+def test_forgot_password_reply_is_identical_and_mail_is_sent_in_background(tmp_path: Path, monkeypatch) -> None:
+    import app.main as main_mod
+
+    sent: list[str] = []
+
+    async def fake_send(**kwargs):
+        sent.append(kwargs["to_email"])
+        return {"delivery": "resend"}
+
+    monkeypatch.setattr(main_mod, "send_password_reset_email", fake_send)
+    _reset_postgres()
+    app = create_app(
+        settings=_settings(tmp_path).model_copy(update={"resend_api_key": "re_test"}),
+        embedder=DeterministicHashEmbedder(),
+        reranker_scorer=KeywordOverlapScorer(),
+    )
+    with TestClient(app) as c:
+        _signup(c, "real@example.com")
+        known = c.post("/auth/forgot-password", json={"email": "real@example.com"})
+        unknown = c.post("/auth/forgot-password", json={"email": "ghost@example.com"})
+    assert known.status_code == unknown.status_code == 200
+    assert known.json() == unknown.json()  # no "delivery" or other hints
+    assert sent == ["real@example.com"]
+
+
+def test_identical_upload_in_flight_is_not_processed_twice(client: TestClient) -> None:
+    h = _signup(client, "a@example.com")
+    uid = client.get("/auth/me", headers=h).json()["user_id"]
+    store = client.app.state.store
+    # Simulate an upload that registered its hash but has not finished processing.
+    import hashlib
+
+    digest = hashlib.sha256(NOTES).hexdigest()
+    store.register_upload_hash(user_id=uid, subject="Bio", content_hash=digest, doc_id="pending-doc")
+    r = _upload(client, h, "bio")
+    assert r.status_code == 409
+    assert "already being uploaded" in r.json()["detail"]
+    # Once that document is gone (failed/deleted) the hash is forgotten and uploads work again.
+    store.delete_document("pending-doc", user_id=uid)
+    assert _upload(client, h, "Bio").status_code == 200
+
+
+def test_expired_shares_are_purged_and_list_is_lightweight(client: TestClient) -> None:
+    h = _signup(client, "a@example.com")
+    store = client.app.state.store
+    sid = client.post("/shares", headers=h, json={"title": "old", "messages": [{"role": "user", "content": "hi"}], "expires_in_days": 1}).json()["share_id"]
+    keep = client.post("/shares", headers=h, json={"title": "keep", "messages": [{"role": "user", "content": "hi"}]}).json()["share_id"]
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    with store._connect() as conn:
+        conn.execute("UPDATE shares SET expires_at = ? WHERE share_id = ?", (past, sid))
+    listed = client.get("/shares", headers=h).json()
+    assert [s["share_id"] for s in listed] == [keep]  # expired one purged
+    assert "messages" not in listed[0]  # summaries only, no message bodies

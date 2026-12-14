@@ -1053,7 +1053,9 @@ class SQLiteStore:
                 )
             else:
                 cur = conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
-            return int(cur.rowcount)
+            removed = int(cur.rowcount)
+            conn.execute("DELETE FROM upload_hashes WHERE doc_id = ?", (doc_id,))
+            return removed
 
     # ── Subjects ──────────────────────────────────────────────────────────────
 
@@ -1155,6 +1157,29 @@ class SQLiteStore:
         if doc is None or not doc.ready_for_chat:
             return None  # stale entry (document deleted) or still processing
         return doc
+
+    def find_inflight_upload(
+        self, *, user_id: str, subject: str, content_hash: str, max_age_s: int = 600
+    ) -> Optional[str]:
+        """doc_id of an identical upload registered recently that is not ready yet, if any."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT doc_id, created_at FROM upload_hashes "
+                "WHERE user_id = ? AND subject_key = ? AND content_hash = ?",
+                (user_id, subject.lower(), content_hash),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(row["created_at"]))).total_seconds()
+        except ValueError:
+            return None
+        if age > max_age_s:
+            return None
+        doc = self.get_document(str(row["doc_id"]), user_id=user_id)
+        if doc is not None and doc.ready_for_chat:
+            return None  # finished: handled by find_duplicate_document
+        return str(row["doc_id"])
 
     def count_child_chunks(self, user_id: Optional[str] = None) -> int:
         with self._connect() as conn:
@@ -2209,6 +2234,34 @@ class SQLiteStore:
             "created_at": created_at,
             "expires_at": expires_at,
         }
+
+    def purge_expired_shares(self, user_id: str) -> int:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM shares WHERE user_id = ? AND expires_at IS NOT NULL AND expires_at < ?",
+                (user_id, now_iso),
+            )
+            return int(getattr(cur, "rowcount", 0) or 0)
+
+    def list_share_summaries(self, user_id: str) -> list[dict[str, Any]]:
+        """Share metadata only (no message bodies) for list views."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT share_id, title, subject, created_at, expires_at FROM shares "
+                "WHERE user_id = ? ORDER BY created_at DESC",
+                (user_id,),
+            ).fetchall()
+        return [
+            {
+                "share_id": str(r["share_id"]),
+                "title": str(r["title"]),
+                "subject": r["subject"],
+                "created_at": str(r["created_at"]),
+                "expires_at": str(r["expires_at"]) if r["expires_at"] else None,
+            }
+            for r in rows
+        ]
 
     def count_shares(self, user_id: str) -> int:
         with self._connect() as conn:

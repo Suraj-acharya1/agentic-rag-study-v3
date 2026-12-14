@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, get_args, get_origin
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
@@ -62,6 +62,8 @@ from app.agent.flashcards import (
     grade_quiz,
 )
 from app.agent.graph import NOT_FOUND_MESSAGE, AgenticRAGGraph
+logger = logging.getLogger(__name__)
+
 from app.auth import (
     SESSION_COOKIE_NAME,
     AuthUser,
@@ -185,7 +187,7 @@ MAX_HISTORY_CONTENT_CHARS = 8000
 
 class HistoryMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(..., max_length=MAX_HISTORY_CONTENT_CHARS)
+    content: str
 
 
 class ChatRequest(BaseModel):
@@ -203,8 +205,14 @@ class ChatRequest(BaseModel):
     @field_validator("history")
     @classmethod
     def _trim_history(cls, value: List[HistoryMessage]) -> List[HistoryMessage]:
-        # Keep only the most recent turns instead of rejecting long conversations.
-        return value[-MAX_HISTORY_MESSAGES:]
+        # Keep only the most recent turns and shorten very long ones. Long assistant answers are
+        # sent back as history by the UI, so rejecting them would break the next question.
+        return [
+            m
+            if len(m.content) <= MAX_HISTORY_CONTENT_CHARS
+            else HistoryMessage(role=m.role, content=m.content[:MAX_HISTORY_CONTENT_CHARS])
+            for m in value[-MAX_HISTORY_MESSAGES:]
+        ]
 
     @field_validator("attached_doc_ids")
     @classmethod
@@ -344,6 +352,14 @@ class ShareResponse(BaseModel):
     title: str
     subject: Optional[str] = None
     messages: List[Dict[str, Any]]
+    created_at: str
+    expires_at: Optional[str] = None
+
+
+class ShareSummary(BaseModel):
+    share_id: str
+    title: str
+    subject: Optional[str] = None
     created_at: str
     expires_at: Optional[str] = None
 
@@ -633,15 +649,14 @@ def create_app(
             indexer.close()
 
     def _rate_limit_key(request: Request) -> str:
-        # Render/Cloudflare terminate TLS in front of the app, so the socket peer is the
-        # proxy for every user. Prefer the edge-provided client IP when present.
+        # Render sits behind Cloudflare, so the socket peer is the proxy for every user.
+        # Cloudflare always overwrites CF-Connecting-IP with the real client address, so it is
+        # safe to trust there. X-Forwarded-For is client-controlled (its first entry can be
+        # forged to dodge limits) and is deliberately never used.
         if os.getenv("RENDER") or os.getenv("TRUST_PROXY_HEADERS") == "1":
-            cf_ip = request.headers.get("cf-connecting-ip")
+            cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
             if cf_ip:
-                return cf_ip.strip()
-            fwd = request.headers.get("x-forwarded-for")
-            if fwd:
-                return fwd.split(",")[0].strip()
+                return cf_ip
         return get_remote_address(request)
 
     limiter = Limiter(
@@ -656,6 +671,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.limiter = limiter
+    app.state.rate_limit_key = _rate_limit_key
 
     @app.exception_handler(RateLimitExceeded)
     async def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
@@ -892,6 +908,7 @@ def create_app(
     async def forgot_password(
         request: Request,
         payload: ForgotPasswordRequest,
+        background_tasks: BackgroundTasks,
     ) -> Dict[str, Any]:
         store: SQLiteStore = app.state.store
         qdrant_user_store: Optional[QdrantUserStore] = app.state.qdrant_user_store
@@ -927,6 +944,29 @@ def create_app(
             code_hash=code_hash,
             expires_at=expires_at,
         )
+
+        if (cfg.resend_api_key or "").strip() or (cfg.brevo_api_key or "").strip():
+            # Send in the background so an existing account is not slower to answer than an
+            # unknown one (response time would otherwise reveal which emails are registered).
+            async def _deliver_reset_email() -> None:
+                try:
+                    await send_password_reset_email(
+                        to_email=clean_email,
+                        code=otp_code,
+                        resend_api_key=cfg.resend_api_key,
+                        brevo_api_key=cfg.brevo_api_key,
+                        mail_from_email=cfg.mail_from_email,
+                    )
+                except Exception as bg_exc:
+                    logger.error(
+                        "Password reset email failed: %s",
+                        sanitize_error_message(
+                            bg_exc, secrets=(cfg.resend_api_key, cfg.brevo_api_key)
+                        ),
+                    )
+
+            background_tasks.add_task(_deliver_reset_email)
+            return generic_reply
 
         try:
             delivery_info = await send_password_reset_email(
@@ -1405,6 +1445,28 @@ def create_app(
                     content={k: v for k, v in dup_job.items() if k != "user_id"},
                 )
             return dup_result
+
+        inflight_doc_id = dup_store.find_inflight_upload(
+            user_id=user.user_id, subject=clean_subject, content_hash=content_hash
+        )
+        if inflight_doc_id:
+            running = next(
+                (
+                    j
+                    for j in app.state.upload_jobs.values()
+                    if j.get("doc_id") == inflight_doc_id and j.get("user_id") == user.user_id
+                ),
+                None,
+            )
+            if running is not None and (background or bool(async_query)):
+                return JSONResponse(
+                    status_code=202,
+                    content={k: v for k, v in running.items() if k != "user_id"},
+                )
+            raise HTTPException(
+                status_code=409,
+                detail="This file is already being uploaded and processed. Please wait a moment.",
+            )
 
         doc_id = str(uuid.uuid4())
         stored_path = app.state.settings.resolved_pdf_storage_dir / f"{doc_id}{ext}"
@@ -2033,6 +2095,7 @@ def create_app(
         store: SQLiteStore = app.state.store
         if len(json.dumps(payload.messages, default=str)) > MAX_SHARE_BYTES:
             raise HTTPException(status_code=413, detail="Shared conversation is too large.")
+        store.purge_expired_shares(user.user_id)
         if store.count_shares(user.user_id) >= MAX_SHARES_PER_USER:
             raise HTTPException(
                 status_code=429,
@@ -2054,12 +2117,13 @@ def create_app(
         )
         return ShareResponse(**saved)
 
-    @app.get("/shares", response_model=List[ShareResponse])
+    @app.get("/shares", response_model=List[ShareSummary])
     async def list_my_shares(
         user: AuthUser = Depends(get_current_user),
-    ) -> List[ShareResponse]:
+    ) -> List[ShareSummary]:
         store: SQLiteStore = app.state.store
-        return [ShareResponse(**row) for row in store.list_shares(user.user_id)]
+        store.purge_expired_shares(user.user_id)
+        return [ShareSummary(**row) for row in store.list_share_summaries(user.user_id)]
 
     @app.delete("/shares/{share_id}")
     async def delete_share(

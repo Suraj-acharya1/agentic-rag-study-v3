@@ -576,19 +576,22 @@ class HybridIndexer:
     ) -> None:
         """Delete all indexed points belonging to `doc_id` (scoped to `user_id` when given)."""
         self._corpus_version += 1
-        with self._qdrant_lock:
-            if not self.client.collection_exists(self.collection_name):
-                return
-            must_conditions = [FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
-            if user_id:
-                must_conditions.append(
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id))
+        try:
+            with self._qdrant_lock:
+                if not self.client.collection_exists(self.collection_name):
+                    return
+                must_conditions = [FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+                if user_id:
+                    must_conditions.append(
+                        FieldCondition(key="user_id", match=MatchValue(value=user_id))
+                    )
+                self.client.delete(
+                    collection_name=self.collection_name,
+                    points_selector=FilterSelector(filter=Filter(must=must_conditions)),
+                    wait=True,
                 )
-            self.client.delete(
-                collection_name=self.collection_name,
-                points_selector=FilterSelector(filter=Filter(must=must_conditions)),
-                wait=True,
-            )
+        finally:
+            self._corpus_version += 1  # bump again after the change so concurrent reads can't cache stale data
 
     def rename_subject(
         self,

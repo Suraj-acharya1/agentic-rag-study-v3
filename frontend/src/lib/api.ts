@@ -107,7 +107,8 @@ function buildAuthHeaders(extra?: HeadersInit): Headers {
   return headers;
 }
 
-const RETRY_DELAYS_MS = [1500, 4000, 8000];
+// ~28 s in total: enough for a free-tier backend to wake from sleep.
+const RETRY_DELAYS_MS = [1500, 4000, 8000, 15000];
 
 function isRetryable(method: string, url: string): boolean {
   // Only retry requests that are safe to repeat: reads, and the login call.
@@ -127,7 +128,8 @@ async function fetchWithRetry(url: string, init: RequestInit): Promise<Response>
       if (!(retryable && transient) || attempt === RETRY_DELAYS_MS.length) return res;
     } catch (err) {
       lastError = err;
-      if (!retryable || attempt === RETRY_DELAYS_MS.length) throw err;
+      const aborted = err instanceof DOMException && err.name === "AbortError";
+      if (aborted || !retryable || attempt === RETRY_DELAYS_MS.length) throw err;
     }
     await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
   }
@@ -158,6 +160,12 @@ async function parseErrorDetail(res: Response): Promise<string> {
   try {
     const data = await res.json();
     if (data && typeof data.detail === "string") return data.detail;
+    // FastAPI validation errors (422) come back as a list of {msg, loc}; show a readable line.
+    if (data && Array.isArray(data.detail) && data.detail.length > 0) {
+      const first = data.detail[0] as { msg?: string; loc?: unknown[] };
+      const field = Array.isArray(first.loc) ? String(first.loc[first.loc.length - 1]) : "";
+      return field && first.msg ? `Invalid ${field}: ${first.msg}` : "Invalid request.";
+    }
   } catch {
     // ignore JSON parse failure
   }
