@@ -26,6 +26,17 @@ logger = logging.getLogger(__name__)
 
 NOT_FOUND_MESSAGE = "Not found in the uploaded PDFs."
 
+_REFUSAL_RE = re.compile(
+    r"^\s*(?:i['\u2019]?m sorry|sorry|i apologi[sz]e|i can['\u2019]?t|i cannot|i['\u2019]?m unable|i am unable)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_refusal(answer: str) -> bool:
+    """Short model refusals ("I'm sorry, but I can't comply") should not carry citations."""
+    text = (answer or "").strip()
+    return len(text) <= 240 and "[" not in text and bool(_REFUSAL_RE.match(text))
+
 
 _OVERVIEW_QUERY_RE = re.compile(
     r"\b(how many|count|total|all questions|list|summarize|summary|overview|syllabus|all modules|module\s*\d+.*\band\b.*module\s*\d+)\b",
@@ -1055,7 +1066,7 @@ class AgenticRAGGraph:
                 chunks.append(chunk.token)
                 await on_token(chunk.token)
             answer = "".join(chunks).strip() or NOT_FOUND_MESSAGE
-            if answer == NOT_FOUND_MESSAGE:
+            if answer == NOT_FOUND_MESSAGE or _is_refusal(answer):
                 citations = []
             return {"answer": answer, "citations": citations, "model_used": model_used}
 
@@ -1068,7 +1079,7 @@ class AgenticRAGGraph:
             preferred_provider=state.get("provider"),
         )
         answer = res.content.strip() or NOT_FOUND_MESSAGE
-        if answer == NOT_FOUND_MESSAGE:
+        if answer == NOT_FOUND_MESSAGE or _is_refusal(answer):
             citations = []
         return {"answer": answer, "citations": citations, "model_used": res.model}
 

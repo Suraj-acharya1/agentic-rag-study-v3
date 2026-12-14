@@ -243,3 +243,51 @@ def test_min_dense_score_filters_weak_dense_only_hits(client: TestClient) -> Non
     filtered = indexer.search("zzzz qqqq unrelated", top_k=3, user_id=uid)
     assert len(filtered) <= len(baseline)
     assert filtered == []
+
+
+# ── #14-#17 low-priority fixes ──────────────────────────────────────────────────
+def test_saved_citation_requires_own_document(client: TestClient) -> None:
+    owner = _signup(client, "owner@example.com")
+    other = _signup(client, "other@example.com")
+    doc_id = _upload(client, owner, "Biology").json()["doc_id"]
+
+    bogus = client.post("/citations", headers=owner, json={"doc_id": "x", "file_name": "f.txt"})
+    assert bogus.status_code == 404
+    foreign = client.post("/citations", headers=other, json={"doc_id": doc_id, "file_name": "f.txt"})
+    assert foreign.status_code == 404  # cannot cite someone else's document
+
+    ok = client.post(
+        "/citations",
+        headers=owner,
+        json={"doc_id": doc_id, "file_name": "spoofed.pdf", "subject": "Spoofed", "snippet": "s" * 5000},
+    )
+    assert ok.status_code == 200, ok.text
+    body = ok.json()
+    assert body["file_name"] == "notes.txt" and body["subject"] == "Biology"  # from the stored doc
+    assert len(body["snippet"]) <= 2000
+
+
+def test_flashcards_unknown_subject_is_404_and_free(client: TestClient) -> None:
+    h = _signup(client, "a@example.com")
+    r = client.post("/flashcards", headers=h, json={"subject": "Nope Subject", "count": 3})
+    assert r.status_code == 404
+    assert "Nope Subject" in r.json()["detail"]
+    assert client.get("/quota", headers=h).json()["used_today"] == 0
+
+
+def test_flashcards_with_no_cards_do_not_use_quota(client: TestClient) -> None:
+    h = _signup(client, "a@example.com")
+    client.post("/subjects", headers=h, json={"name": "Empty"})  # exists but has no documents
+    r = client.post("/flashcards", headers=h, json={"subject": "empty", "count": 3})
+    assert r.status_code == 200 and r.json()["cards"] == []
+    assert client.get("/quota", headers=h).json()["used_today"] == 0
+
+
+def test_refusal_detection_drops_citations() -> None:
+    from app.agent.graph import _is_refusal
+
+    assert _is_refusal("I\u2019m sorry, but I can\u2019t comply with that.")
+    assert _is_refusal("I cannot help with that request.")
+    assert not _is_refusal("The Calvin cycle occurs in the stroma [1].")
+    assert not _is_refusal("I can't tell from the intro, but the stroma hosts it [1].")
+    assert not _is_refusal("Sorry-style opening but long " + "x" * 300)

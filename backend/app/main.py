@@ -2094,6 +2094,14 @@ def create_app(
         router: LLMRouter = app.state.llm_router
         cfg_state: Settings = app.state.settings
 
+        requested_subject = (payload.subject or "").strip()
+        if requested_subject and requested_subject.lower() != "all":
+            if not store.subject_exists(user.user_id, requested_subject):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Subject '{requested_subject}' was not found.",
+                )
+
         result = await generate_flashcards_and_links(
             sqlite_store=store,
             indexer=indexer,
@@ -2109,14 +2117,16 @@ def create_app(
             fast_full_doc_max_chars=cfg_state.fast_full_doc_max_chars,
             user_id=user.user_id,
         )
-        store.log_study_activity(
-            user_id=user.user_id,
-            activity_type="flashcard_generate",
-            subject=payload.subject or "all",
-            topic=(payload.topic or "")[:100],
-            score=None,
-            metadata={"cards_count": len(result.get("cards", []))},
-        )
+        if result.get("cards"):
+            # Only count generations that produced cards against the daily quota/stats.
+            store.log_study_activity(
+                user_id=user.user_id,
+                activity_type="flashcard_generate",
+                subject=payload.subject or "all",
+                topic=(payload.topic or "")[:100],
+                score=None,
+                metadata={"cards_count": len(result.get("cards", []))},
+            )
         return FlashcardsResponse(**result)
 
     @app.get("/flashcards/decks")
@@ -2276,13 +2286,18 @@ def create_app(
         user: AuthUser = Depends(get_current_user),
     ) -> Dict[str, Any]:
         store: SQLiteStore = app.state.store
+        # Only the user's own documents can be cited; file name and subject come from the
+        # stored document rather than the client, so a saved citation can't be spoofed.
+        doc = store.get_document(payload.doc_id, user_id=user.user_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
         cid = (payload.id or "").strip() or str(uuid.uuid4())
         return store.upsert_saved_citation(
             user_id=user.user_id,
             citation_id=cid,
-            doc_id=payload.doc_id,
-            file_name=payload.file_name,
-            subject=payload.subject,
+            doc_id=doc.doc_id,
+            file_name=doc.file_name,
+            subject=doc.subject,
             page_number=payload.page_number,
             page_numbers=payload.page_numbers,
             section_heading=payload.section_heading,
@@ -2290,8 +2305,8 @@ def create_app(
             child_id=payload.child_id,
             source_id=payload.source_id,
             rerank_score=payload.rerank_score,
-            snippet=payload.snippet,
-            query=payload.query,
+            snippet=(payload.snippet or "")[:2000],
+            query=(payload.query or "")[:500],
             saved_at=payload.saved_at,
         )
 

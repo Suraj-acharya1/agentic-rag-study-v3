@@ -1100,6 +1100,23 @@ class SQLiteStore:
                 ).fetchone()
         return str(row["name"]) if row is not None else clean
 
+    def subject_exists(self, user_id: str, name: str) -> bool:
+        """True if the user has a subject folder or any document under `name` (case-insensitive)."""
+        clean = (name or "").strip()
+        if not clean:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM subjects WHERE user_id = ? AND LOWER(name) = LOWER(?) LIMIT 1",
+                (user_id, clean),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT 1 FROM documents WHERE user_id = ? AND LOWER(subject) = LOWER(?) LIMIT 1",
+                    (user_id, clean),
+                ).fetchone()
+        return row is not None
+
     def register_upload_hash(
         self, *, user_id: str, subject: str, content_hash: str, doc_id: str
     ) -> None:
