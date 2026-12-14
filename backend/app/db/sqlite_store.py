@@ -480,8 +480,19 @@ class SQLiteStore:
                     messages_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS upload_hashes (
+                    user_id TEXT NOT NULL,
+                    subject_key TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, subject_key, content_hash)
+                );
                 """
             )
+            self._ensure_column(conn, "shares", "expires_at", "TEXT")
+            self._ensure_column(conn, "quiz_sessions", "result_json", "TEXT")
 
             # Idempotent migrations for existing Sprint 1-3 SQLite files
             for tbl in ("documents", "parent_chunks", "child_chunks", "shares"):
@@ -1052,7 +1063,7 @@ class SQLiteStore:
         name: str,
         pinned: Optional[bool] = None,
     ) -> None:
-        clean = name.strip()
+        clean = self.canonical_subject_name(user_id, name.strip())
         if not clean:
             return
         created_at = datetime.now(timezone.utc).isoformat()
@@ -1069,6 +1080,74 @@ class SQLiteStore:
                     "UPDATE subjects SET pinned = ? WHERE user_id = ? AND name = ?",
                     (1 if pinned else 0, user_id, clean),
                 )
+
+    def canonical_subject_name(self, user_id: str, name: str) -> str:
+        """Return the existing spelling of a subject (case-insensitive) or `name` if new."""
+        clean = (name or "").strip()
+        if not clean:
+            return clean
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT name FROM subjects WHERE user_id = ? AND LOWER(name) = LOWER(?) "
+                "ORDER BY created_at ASC LIMIT 1",
+                (user_id, clean),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT subject AS name FROM documents WHERE user_id = ? AND LOWER(subject) = LOWER(?) "
+                    "ORDER BY created_at ASC LIMIT 1",
+                    (user_id, clean),
+                ).fetchone()
+        return str(row["name"]) if row is not None else clean
+
+    def register_upload_hash(
+        self, *, user_id: str, subject: str, content_hash: str, doc_id: str
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM upload_hashes WHERE user_id = ? AND subject_key = ? AND content_hash = ?",
+                (user_id, subject.lower(), content_hash),
+            )
+            conn.execute(
+                """
+                INSERT INTO upload_hashes (user_id, subject_key, content_hash, doc_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    subject.lower(),
+                    content_hash,
+                    doc_id,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+    def find_duplicate_document(
+        self, *, user_id: str, subject: str, content_hash: str
+    ) -> Optional[DocumentRecord]:
+        """Existing, still-present document with identical bytes in the same subject."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT doc_id FROM upload_hashes "
+                "WHERE user_id = ? AND subject_key = ? AND content_hash = ?",
+                (user_id, subject.lower(), content_hash),
+            ).fetchone()
+        if row is None:
+            return None
+        doc = self.get_document(str(row["doc_id"]), user_id=user_id)
+        if doc is None or not doc.ready_for_chat:
+            return None  # stale entry (document deleted) or still processing
+        return doc
+
+    def count_child_chunks(self, user_id: Optional[str] = None) -> int:
+        with self._connect() as conn:
+            if user_id:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM child_chunks WHERE user_id = ?", (user_id,)
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) FROM child_chunks").fetchone()
+        return int(row[0])
 
     def delete_subject_folder(self, user_id: str, name: str) -> None:
         with self._connect() as conn:
@@ -1729,7 +1808,15 @@ class SQLiteStore:
             "topic": row["topic"],
             "questions": json.loads(row["questions_json"] or "[]"),
             "created_at": str(row["created_at"]),
+            "result": json.loads(row["result_json"]) if row["result_json"] else None,
         }
+
+    def save_quiz_result(self, quiz_id: str, user_id: str, result: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE quiz_sessions SET result_json = ? WHERE quiz_id = ? AND user_id = ?",
+                (json.dumps(result), quiz_id, user_id),
+            )
 
     def save_flashcard_deck(
         self,
@@ -2086,15 +2173,16 @@ class SQLiteStore:
         subject: Optional[str],
         messages: Sequence[dict[str, Any]],
         user_id: str = "default",
+        expires_at: Optional[str] = None,
     ) -> dict[str, Any]:
         created_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO shares (share_id, user_id, title, subject, messages_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO shares (share_id, user_id, title, subject, messages_json, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (share_id, user_id, title, subject, json.dumps(list(messages)), created_at),
+                (share_id, user_id, title, subject, json.dumps(list(messages)), created_at, expires_at),
             )
         return {
             "share_id": share_id,
@@ -2102,6 +2190,40 @@ class SQLiteStore:
             "subject": subject,
             "messages": list(messages),
             "created_at": created_at,
+            "expires_at": expires_at,
+        }
+
+    def count_shares(self, user_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM shares WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return int(row[0])
+
+    def list_shares(self, user_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM shares WHERE user_id = ? ORDER BY created_at DESC", (user_id,)
+            ).fetchall()
+        return [self._row_to_share(r) for r in rows]
+
+    def delete_share(self, share_id: str, user_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM shares WHERE share_id = ? AND user_id = ?", (share_id, user_id)
+            )
+            return bool(getattr(cur, "rowcount", 0))
+
+    @staticmethod
+    def _row_to_share(row: Any) -> dict[str, Any]:
+        keys = row.keys() if hasattr(row, "keys") else []
+        return {
+            "share_id": str(row["share_id"]),
+            "title": str(row["title"]),
+            "subject": row["subject"],
+            "messages": json.loads(row["messages_json"]),
+            "created_at": str(row["created_at"]),
+            "expires_at": (str(row["expires_at"]) if "expires_at" in keys and row["expires_at"] else None),
         }
 
     def get_share(self, share_id: str) -> Optional[dict[str, Any]]:
@@ -2112,13 +2234,7 @@ class SQLiteStore:
             ).fetchone()
         if row is None:
             return None
-        return {
-            "share_id": str(row["share_id"]),
-            "title": str(row["title"]),
-            "subject": row["subject"],
-            "messages": json.loads(row["messages_json"]),
-            "created_at": str(row["created_at"]),
-        }
+        return self._row_to_share(row)
 
     def get_stats(self, user_id: Optional[str] = None) -> dict[str, int]:
         with self._connect() as conn:

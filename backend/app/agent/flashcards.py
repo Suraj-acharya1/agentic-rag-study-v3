@@ -833,6 +833,11 @@ async def grade_quiz(
     if session is None:
         raise KeyError("Quiz session not found.")
 
+    # Idempotent: a quiz is graded once. Re-submitting returns the stored result and does
+    # not log extra study activity (which previously inflated dashboard statistics).
+    if session.get("result"):
+        return session["result"]
+
     questions: list[dict[str, Any]] = session["questions"]
     subj = str(session.get("subject") or "General")
     answer_map = {str(a.get("question_id")): a for a in answers}
@@ -970,7 +975,7 @@ async def grade_quiz(
             metadata={"quiz_id": quiz_id},
         )
 
-    return {
+    result = {
         "quiz_id": quiz_id,
         "subject": subj,
         "earned_marks": round(earned_total, 1),
@@ -979,3 +984,5 @@ async def grade_quiz(
         "weak_topics": weak_topics,
         "breakdown": breakdown,
     }
+    sqlite_store.save_quiz_result(quiz_id, user_id, result)
+    return result

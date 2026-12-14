@@ -977,6 +977,22 @@ class AgenticRAGGraph:
                 f'If the provided sources do not contain the answer, respond exactly with: "{NOT_FOUND_MESSAGE}"'
             )
 
+        if strict:
+            # Strict grounding: no unsourced "extra notes". Every statement must be
+            # supported by a <source>; this prevents answers drifting beyond the documents.
+            extras_instruction = (
+                "4. Stay focused on the question. Do NOT add facts, examples, mnemonics, exam tips or "
+                "related topics that are not stated in the provided <source> excerpts, and never attach a "
+                "[n] citation to a statement the cited source does not support."
+            )
+        else:
+            extras_instruction = (
+                '4. End with a short, clearly labeled "## Extra Study Notes & Related Concepts" section '
+                "containing helpful conceptual explanations, exam tips, and connected topics (citing any "
+                "related document pages with [n] and keeping general conceptual explanations distinct "
+                "from document-cited facts)."
+            )
+
         system_prompt = (
             "You are a clear, systematic study assistant (modeled on Gemini/Claude). "
             "Answer using the provided <source> excerpts from the user's documents:\n"
@@ -985,9 +1001,7 @@ class AgenticRAGGraph:
             "(for comparisons such as Question Paper vs. Syllabus or pros/cons).\n"
             '3. Attach concise inline [n] citations from the <source id="..."> tags next to every document-grounded fact '
             "and at the end of each topic/section or key bullet.\n"
-            '4. End with a short, clearly labeled "## Extra Study Notes & Related Concepts" section containing '
-            "helpful conceptual explanations, exam tips, and connected topics (citing any related document pages with [n] "
-            "and keeping general conceptual explanations distinct from document-cited facts).\n"
+            f"{extras_instruction}\n"
             f"{style_instruction} {grounding_instruction}"
         )
 

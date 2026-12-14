@@ -551,6 +551,11 @@ export function LoginView({
                   </>
                 )}
               </button>
+              {mode === "login" && (
+                <p className="text-center text-[11px] text-[var(--text-muted)]">
+                  New here? Use the Create Account tab above. Sign-in errors never reveal whether an email is registered.
+                </p>
+              )}
             </form>
           </>
         )}

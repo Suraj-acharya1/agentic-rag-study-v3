@@ -107,12 +107,39 @@ function buildAuthHeaders(extra?: HeadersInit): Headers {
   return headers;
 }
 
+const RETRY_DELAYS_MS = [1500, 4000, 8000];
+
+function isRetryable(method: string, url: string): boolean {
+  // Only retry requests that are safe to repeat: reads, and the login call.
+  const m = method.toUpperCase();
+  return m === "GET" || m === "HEAD" || (m === "POST" && url.endsWith("/auth/login"));
+}
+
+async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
+  // The free-tier backend sleeps when idle; the first request(s) can fail with a network
+  // error or 502/503/504 while it wakes up. Retry with backoff instead of showing an error.
+  const retryable = isRetryable(init.method || "GET", url);
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      const transient = res.status === 502 || res.status === 503 || res.status === 504;
+      if (!(retryable && transient) || attempt === RETRY_DELAYS_MS.length) return res;
+    } catch (err) {
+      lastError = err;
+      if (!retryable || attempt === RETRY_DELAYS_MS.length) throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
+  }
+  throw lastError instanceof Error ? lastError : new Error("Network request failed");
+}
+
 async function apiFetch(
   url: string,
   init: RequestInit = {},
   options: { skipUnauthorizedCallback?: boolean } = {}
 ): Promise<Response> {
-  const res = await fetch(url, {
+  const res = await fetchWithRetry(url, {
     ...init,
     credentials: "include",
     headers: buildAuthHeaders(init.headers),
@@ -196,7 +223,7 @@ export async function fetchMe(): Promise<AuthUser> {
 export async function forgotPassword(email: string): Promise<{
   status: string;
   message: string;
-  delivery: string;
+  delivery?: string;
   dev_notice?: string | null;
 }> {
   const res = await apiFetch(

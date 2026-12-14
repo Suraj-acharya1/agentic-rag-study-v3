@@ -341,18 +341,22 @@ def test_dashboard_streak_weak_areas_and_feedback_dataset(tmp_path: Path) -> Non
             ).status_code
             == 200
         )
+        # Quiz activity can no longer be posted by clients (it is recorded server-side when
+        # a quiz is graded), so seed it directly through the store.
         assert (
             client.post(
                 "/study-activity",
                 headers=headers,
-                json={
-                    "activity_type": "quiz",
-                    "subject": "TOC",
-                    "topic": "Pumping Lemma",
-                    "score": 55.0,
-                },
+                json={"activity_type": "quiz", "subject": "TOC", "score": 55.0},
             ).status_code
-            == 200
+            == 400
+        )
+        client.app.state.store.log_study_activity(
+            user_id=reg.json()["user"]["user_id"],
+            activity_type="quiz",
+            subject="TOC",
+            topic="Pumping Lemma",
+            score=55.0,
         )
 
         # Log thumbs up & thumbs down feedback for fine-tuning dataset

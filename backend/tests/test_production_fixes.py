@@ -171,7 +171,8 @@ def test_qdrant_user_persistence_across_db_reset_and_clear_auth_errors(
             json={"email": "missing@gmail.com", "password": "secretpassword"},
         )
         assert no_acct.status_code == 401
-        assert no_acct.json()["detail"] == "No account found for this email — please click Create Account"
+        # Unknown email and wrong password must be indistinguishable (no account enumeration).
+        assert no_acct.json()["detail"] == "Incorrect email or password."
 
         # Distinct HTTP 401 for wrong password
         wrong_pw = client2.post(
@@ -179,7 +180,7 @@ def test_qdrant_user_persistence_across_db_reset_and_clear_auth_errors(
             json={"email": "suraj.dev@gmail.com", "password": "wrongpassword"},
         )
         assert wrong_pw.status_code == 401
-        assert wrong_pw.json()["detail"] == "Incorrect password. Please try again."
+        assert wrong_pw.json()["detail"] == "Incorrect email or password."
 
         # Valid login with mixed whitespace/caps succeeds via Qdrant Cloud hydration!
         ok_login = client2.post(
@@ -435,7 +436,8 @@ def test_forgot_password_otp_reset_and_qdrant_sync(tmp_path: Path, monkeypatch: 
             "/auth/forgot-password",
             json={"email": "nobody@gmail.com"},
         )
-        assert missing.status_code == 404
+        # Unknown emails get the same generic reply as known ones (no account enumeration).
+        assert missing.status_code == 200
 
         # Forgot-password with mixed case/spaces sends 6-digit OTP via Resend
         fp_resp = client1.post(
@@ -444,8 +446,7 @@ def test_forgot_password_otp_reset_and_qdrant_sync(tmp_path: Path, monkeypatch: 
         )
         assert fp_resp.status_code == 200, fp_resp.text
         body = fp_resp.json()
-        assert body["message"] == "6-digit code sent to your email"
-        assert body["delivery"] == "resend"
+        assert "6-digit code" in body["message"]
         assert len(sent_emails) == 1
         assert sent_emails[0]["url"] == "https://api.resend.com/emails"
         html_body = sent_emails[0]["json"]["html"]
