@@ -5,6 +5,7 @@ import random
 import re
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol, Sequence
@@ -515,6 +516,7 @@ class HybridIndexer:
         qdrant_mode: str = "local",
         qdrant_url: Optional[str] = None,
         qdrant_api_key: Optional[str] = None,
+        min_dense_score: float = 0.0,
     ) -> None:
         if sqlite_store is None:
             raise ValueError("sqlite_store is required.")
@@ -534,6 +536,14 @@ class HybridIndexer:
         self.rrf_k = rrf_k
         self._payload_indexes_ensured = False
         self._qdrant_lock = threading.RLock()
+        # Dense-only hits scoring below this cosine similarity are dropped (0 disables).
+        self.min_dense_score = float(min_dense_score or 0.0)
+        # Per-scope BM25 index cache; rebuilt only when the corpus changes (see _bm25_search).
+        self._bm25_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+        self._bm25_cache_max = 32
+        self._bm25_cache_ttl_s = 300.0
+        self._corpus_version = 0
+        self._bm25_lock = threading.Lock()
 
         if self.qdrant_mode == "cloud":
             clean_url = (qdrant_url or "").strip()
@@ -565,19 +575,23 @@ class HybridIndexer:
         user_id: Optional[str] = None,
     ) -> None:
         """Delete all indexed points belonging to `doc_id` (scoped to `user_id` when given)."""
-        with self._qdrant_lock:
-            if not self.client.collection_exists(self.collection_name):
-                return
-            must_conditions = [FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
-            if user_id:
-                must_conditions.append(
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id))
+        self._corpus_version += 1
+        try:
+            with self._qdrant_lock:
+                if not self.client.collection_exists(self.collection_name):
+                    return
+                must_conditions = [FieldCondition(key="doc_id", match=MatchValue(value=doc_id))]
+                if user_id:
+                    must_conditions.append(
+                        FieldCondition(key="user_id", match=MatchValue(value=user_id))
+                    )
+                self.client.delete(
+                    collection_name=self.collection_name,
+                    points_selector=FilterSelector(filter=Filter(must=must_conditions)),
+                    wait=True,
                 )
-            self.client.delete(
-                collection_name=self.collection_name,
-                points_selector=FilterSelector(filter=Filter(must=must_conditions)),
-                wait=True,
-            )
+        finally:
+            self._corpus_version += 1  # bump again after the change so concurrent reads can't cache stale data
 
     def rename_subject(
         self,
@@ -586,6 +600,7 @@ class HybridIndexer:
         user_id: Optional[str] = None,
     ) -> None:
         """Update the `subject` payload field for Qdrant points matching `old_subject` and `user_id`."""
+        self._corpus_version += 1
         with self._qdrant_lock:
             if not self.client.collection_exists(self.collection_name):
                 return
@@ -782,6 +797,13 @@ class HybridIndexer:
             user_id=user_id,
         )
 
+        if self.min_dense_score > 0.0 and dense_hits:
+            # Drop dense hits that are not similar enough, unless BM25 also matched them.
+            bm25_ids = {cid for cid, _ in bm25_hits}
+            dense_hits = [
+                h for h in dense_hits if h[1] >= self.min_dense_score or h[0] in bm25_ids
+            ]
+
         if not dense_hits and not bm25_hits:
             return []
 
@@ -908,19 +930,46 @@ class HybridIndexer:
         limit: int,
         user_id: Optional[str] = None,
     ) -> tuple[list[tuple[str, float]], dict[str, ChildChunkRecord]]:
-        chunks = self.sqlite_store.list_child_chunks(
-            subject=subject, doc_id=doc_id, user_id=user_id
-        )
-        chunk_lookup = {c.child_id: c for c in chunks}
-        if not chunks:
-            return [], chunk_lookup
-
         query_tokens = self._tokenize(query)
-        if not query_tokens:
+
+        # Reuse the BM25 index across queries. It is rebuilt when the user's chunk count or
+        # the indexer's corpus version changes (upload/delete/rename), or after the TTL.
+        cache_key = (user_id, (subject or "").lower(), doc_id)
+        try:
+            fingerprint = (self.sqlite_store.count_child_chunks(user_id), self._corpus_version)
+        except Exception:
+            fingerprint = None
+        entry = None
+        now = time.monotonic()
+        with self._bm25_lock:
+            cached = self._bm25_cache.get(cache_key)
+            if (
+                cached is not None
+                and fingerprint is not None
+                and cached[0] == fingerprint
+                and now - cached[1] < self._bm25_cache_ttl_s
+            ):
+                self._bm25_cache.move_to_end(cache_key)
+                entry = cached
+        if entry is None:
+            chunks = self.sqlite_store.list_child_chunks(
+                subject=subject, doc_id=doc_id, user_id=user_id
+            )
+            bm25_index = (
+                BM25Okapi([self._tokenize(c.content) for c in chunks]) if chunks else None
+            )
+            entry = (fingerprint, now, chunks, bm25_index)
+            if fingerprint is not None:
+                with self._bm25_lock:
+                    self._bm25_cache[cache_key] = entry
+                    self._bm25_cache.move_to_end(cache_key)
+                    while len(self._bm25_cache) > self._bm25_cache_max:
+                        self._bm25_cache.popitem(last=False)
+        _, _, chunks, bm25 = entry
+        chunk_lookup = {c.child_id: c for c in chunks}
+        if not chunks or bm25 is None or not query_tokens:
             return [], chunk_lookup
 
-        tokenized_corpus = [self._tokenize(c.content) for c in chunks]
-        bm25 = BM25Okapi(tokenized_corpus)
         scores = bm25.get_scores(query_tokens)
 
         scored: list[tuple[str, float]] = []

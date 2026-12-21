@@ -26,6 +26,17 @@ logger = logging.getLogger(__name__)
 
 NOT_FOUND_MESSAGE = "Not found in the uploaded PDFs."
 
+_REFUSAL_RE = re.compile(
+    r"^\s*(?:i['\u2019]?m sorry|sorry|i apologi[sz]e|i can['\u2019]?t|i cannot|i['\u2019]?m unable|i am unable)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_refusal(answer: str) -> bool:
+    """Short model refusals ("I'm sorry, but I can't comply") should not carry citations."""
+    text = (answer or "").strip()
+    return len(text) <= 240 and "[" not in text and bool(_REFUSAL_RE.match(text))
+
 
 _OVERVIEW_QUERY_RE = re.compile(
     r"\b(how many|count|total|all questions|list|summarize|summary|overview|syllabus|all modules|module\s*\d+.*\band\b.*module\s*\d+)\b",
@@ -977,6 +988,22 @@ class AgenticRAGGraph:
                 f'If the provided sources do not contain the answer, respond exactly with: "{NOT_FOUND_MESSAGE}"'
             )
 
+        if strict:
+            # Strict grounding: no unsourced "extra notes". Every statement must be
+            # supported by a <source>; this prevents answers drifting beyond the documents.
+            extras_instruction = (
+                "4. Stay focused on the question. Do NOT add facts, examples, mnemonics, exam tips or "
+                "related topics that are not stated in the provided <source> excerpts, and never attach a "
+                "[n] citation to a statement the cited source does not support."
+            )
+        else:
+            extras_instruction = (
+                '4. End with a short, clearly labeled "## Extra Study Notes & Related Concepts" section '
+                "containing helpful conceptual explanations, exam tips, and connected topics (citing any "
+                "related document pages with [n] and keeping general conceptual explanations distinct "
+                "from document-cited facts)."
+            )
+
         system_prompt = (
             "You are a clear, systematic study assistant (modeled on Gemini/Claude). "
             "Answer using the provided <source> excerpts from the user's documents:\n"
@@ -985,9 +1012,7 @@ class AgenticRAGGraph:
             "(for comparisons such as Question Paper vs. Syllabus or pros/cons).\n"
             '3. Attach concise inline [n] citations from the <source id="..."> tags next to every document-grounded fact '
             "and at the end of each topic/section or key bullet.\n"
-            '4. End with a short, clearly labeled "## Extra Study Notes & Related Concepts" section containing '
-            "helpful conceptual explanations, exam tips, and connected topics (citing any related document pages with [n] "
-            "and keeping general conceptual explanations distinct from document-cited facts).\n"
+            f"{extras_instruction}\n"
             f"{style_instruction} {grounding_instruction}"
         )
 
@@ -1041,7 +1066,7 @@ class AgenticRAGGraph:
                 chunks.append(chunk.token)
                 await on_token(chunk.token)
             answer = "".join(chunks).strip() or NOT_FOUND_MESSAGE
-            if answer == NOT_FOUND_MESSAGE:
+            if answer == NOT_FOUND_MESSAGE or _is_refusal(answer):
                 citations = []
             return {"answer": answer, "citations": citations, "model_used": model_used}
 
@@ -1054,7 +1079,7 @@ class AgenticRAGGraph:
             preferred_provider=state.get("provider"),
         )
         answer = res.content.strip() or NOT_FOUND_MESSAGE
-        if answer == NOT_FOUND_MESSAGE:
+        if answer == NOT_FOUND_MESSAGE or _is_refusal(answer):
             citations = []
         return {"answer": answer, "citations": citations, "model_used": res.model}
 

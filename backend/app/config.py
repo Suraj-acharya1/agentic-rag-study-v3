@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     child_chunk_tokens: int = 350
     child_chunk_overlap: int = 50
     rrf_k: int = 60
+    # Minimum cosine similarity for dense-only hits (0 disables). Calibrate with your
+    # eval set; ~0.5 worked for gemini-embedding-001 in manual tests.
+    min_dense_score: float = 0.0
     max_pdf_pages: int = 250
     max_upload_mb: int = 100
     fast_pdf_extract_threshold: int = 60

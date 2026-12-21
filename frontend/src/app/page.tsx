@@ -1055,14 +1055,8 @@ export default function HomePage() {
         : subj
           ? `${subj} documents`
           : "all uploaded documents";
-    void recordStudyActivity({
-      activity_type: "quiz",
-      subject: subj || "General",
-      topic: `${subj || "Study"} Mock Quiz`,
-      score: 100,
-    })
-      .then(() => fetchDashboard().then(setDashboard))
-      .catch(() => undefined);
+    // Quiz activity (with the real score) is recorded server-side when a quiz is graded.
+    // Do not log a fake 100% score here: it inflated the dashboard's average quiz score.
     void sendPrompt(
       `Create a 5-question exam-style mock quiz from the active documents (${scopeText}), mixing conceptual and application questions, followed by a concise Answer Key with page citations.`,
       "exam",

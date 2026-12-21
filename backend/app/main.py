@@ -6,7 +6,9 @@ import asyncio
 import json
 import logging
 import math
+import hashlib
 import re
+import secrets
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -14,10 +16,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, get_args, get_origin
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -60,6 +62,8 @@ from app.agent.flashcards import (
     grade_quiz,
 )
 from app.agent.graph import NOT_FOUND_MESSAGE, AgenticRAGGraph
+logger = logging.getLogger(__name__)
+
 from app.auth import (
     SESSION_COOKIE_NAME,
     AuthUser,
@@ -166,13 +170,28 @@ class SearchTestResponse(BaseModel):
     results: List[SearchResultItem]
 
 
+_DUMMY_PASSWORD_HASH = hash_password("dummy-password-for-timing-only")
+
+_INDEX_HEADER_RE = re.compile(r"^\[[^\]\n]*\|[^\]\n]*Page \d+[^\]\n]*\]\n?")
+
+
+def _strip_index_header(text: str) -> str:
+    """Remove the retrieval-only `[Subject | file | Page n | Heading]` prefix from display text."""
+    return _INDEX_HEADER_RE.sub("", text or "", count=1)
+
+
+MAX_CHAT_MESSAGE_CHARS = 4000
+MAX_HISTORY_MESSAGES = 40
+MAX_HISTORY_CONTENT_CHARS = 8000
+
+
 class HistoryMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
 
 
 class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1)
+    message: str = Field(..., min_length=1, max_length=MAX_CHAT_MESSAGE_CHARS)
     history: List[HistoryMessage] = Field(default_factory=list)
     conversation_id: Optional[str] = None
     subject: Optional[str] = None
@@ -182,6 +201,23 @@ class ChatRequest(BaseModel):
     provider: Optional[ProviderPreference] = None
     study_mode: Literal["study", "exam", "eli5"] = "study"
     strict_grounding: bool = True
+
+    @field_validator("history")
+    @classmethod
+    def _trim_history(cls, value: List[HistoryMessage]) -> List[HistoryMessage]:
+        # Keep only the most recent turns and shorten very long ones. Long assistant answers are
+        # sent back as history by the UI, so rejecting them would break the next question.
+        return [
+            m
+            if len(m.content) <= MAX_HISTORY_CONTENT_CHARS
+            else HistoryMessage(role=m.role, content=m.content[:MAX_HISTORY_CONTENT_CHARS])
+            for m in value[-MAX_HISTORY_MESSAGES:]
+        ]
+
+    @field_validator("attached_doc_ids")
+    @classmethod
+    def _cap_attached_docs(cls, value: List[str]) -> List[str]:
+        return value[:50]
 
 
 class AuthRequest(BaseModel):
@@ -239,7 +275,7 @@ class StudyActivityRequest(BaseModel):
     ]
     subject: Optional[str] = None
     topic: Optional[str] = None
-    score: Optional[float] = None
+    score: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -299,10 +335,16 @@ class DocumentPagesResponse(BaseModel):
     pages: List[DocumentPageItem]
 
 
+MAX_SHARE_MESSAGES = 200
+MAX_SHARE_BYTES = 256 * 1024
+MAX_SHARES_PER_USER = 100
+
+
 class ShareCreateRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
-    subject: Optional[str] = None
-    messages: List[Dict[str, Any]] = Field(default_factory=list)
+    subject: Optional[str] = Field(default=None, max_length=120)
+    messages: List[Dict[str, Any]] = Field(default_factory=list, max_length=MAX_SHARE_MESSAGES)
+    expires_in_days: Optional[int] = Field(default=None, ge=1, le=365)
 
 
 class ShareResponse(BaseModel):
@@ -311,6 +353,15 @@ class ShareResponse(BaseModel):
     subject: Optional[str] = None
     messages: List[Dict[str, Any]]
     created_at: str
+    expires_at: Optional[str] = None
+
+
+class ShareSummary(BaseModel):
+    share_id: str
+    title: str
+    subject: Optional[str] = None
+    created_at: str
+    expires_at: Optional[str] = None
 
 
 class DeleteDocumentResponse(BaseModel):
@@ -490,6 +541,7 @@ def create_app(
             embedder=embedding_provider,
             collection_name=cfg.qdrant_collection,
             rrf_k=cfg.rrf_k,
+            min_dense_score=cfg.min_dense_score,
             qdrant_mode=cfg.qdrant_mode,
             qdrant_url=cfg.qdrant_url,
             qdrant_api_key=cfg.qdrant_api_key,
@@ -596,8 +648,19 @@ def create_app(
                     pass
             indexer.close()
 
+    def _rate_limit_key(request: Request) -> str:
+        # Render sits behind Cloudflare, so the socket peer is the proxy for every user.
+        # Cloudflare always overwrites CF-Connecting-IP with the real client address, so it is
+        # safe to trust there. X-Forwarded-For is client-controlled (its first entry can be
+        # forged to dodge limits) and is deliberately never used.
+        if os.getenv("RENDER") or os.getenv("TRUST_PROXY_HEADERS") == "1":
+            cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+            if cf_ip:
+                return cf_ip
+        return get_remote_address(request)
+
     limiter = Limiter(
-        key_func=get_remote_address,
+        key_func=_rate_limit_key,
         default_limits=[cfg.rate_limit_default],
     )
 
@@ -608,6 +671,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.limiter = limiter
+    app.state.rate_limit_key = _rate_limit_key
 
     @app.exception_handler(RateLimitExceeded)
     async def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
@@ -799,16 +863,18 @@ def create_app(
                     created_at=remote["created_at"],
                 )
 
+        # Same response for "unknown email" and "wrong password" so the endpoint can't
+        # be used to discover which emails have accounts. A dummy hash check keeps the
+        # response time comparable for both cases.
+        invalid_login = HTTPException(
+            status_code=401,
+            detail="Incorrect email or password.",
+        )
         if user_row is None:
-            raise HTTPException(
-                status_code=401,
-                detail="No account found for this email — please click Create Account",
-            )
+            verify_password(payload.password, _DUMMY_PASSWORD_HASH)
+            raise invalid_login
         if not verify_password(payload.password, user_row.password_hash):
-            raise HTTPException(
-                status_code=401,
-                detail="Incorrect password. Please try again.",
-            )
+            raise invalid_login
 
         auth_user = AuthUser(
             user_id=user_row.user_id,
@@ -842,6 +908,7 @@ def create_app(
     async def forgot_password(
         request: Request,
         payload: ForgotPasswordRequest,
+        background_tasks: BackgroundTasks,
     ) -> Dict[str, Any]:
         store: SQLiteStore = app.state.store
         qdrant_user_store: Optional[QdrantUserStore] = app.state.qdrant_user_store
@@ -862,11 +929,12 @@ def create_app(
                     created_at=remote["created_at"],
                 )
 
+        generic_reply = {
+            "status": "ok",
+            "message": "If an account exists for that email, a 6-digit code has been sent.",
+        }
         if user_row is None:
-            raise HTTPException(
-                status_code=404,
-                detail="No account found for this email — please click Create Account",
-            )
+            return generic_reply
 
         otp_code = generate_reset_otp()
         code_hash = hash_reset_code(clean_email, otp_code)
@@ -876,6 +944,29 @@ def create_app(
             code_hash=code_hash,
             expires_at=expires_at,
         )
+
+        if (cfg.resend_api_key or "").strip() or (cfg.brevo_api_key or "").strip():
+            # Send in the background so an existing account is not slower to answer than an
+            # unknown one (response time would otherwise reveal which emails are registered).
+            async def _deliver_reset_email() -> None:
+                try:
+                    await send_password_reset_email(
+                        to_email=clean_email,
+                        code=otp_code,
+                        resend_api_key=cfg.resend_api_key,
+                        brevo_api_key=cfg.brevo_api_key,
+                        mail_from_email=cfg.mail_from_email,
+                    )
+                except Exception as bg_exc:
+                    logger.error(
+                        "Password reset email failed: %s",
+                        sanitize_error_message(
+                            bg_exc, secrets=(cfg.resend_api_key, cfg.brevo_api_key)
+                        ),
+                    )
+
+            background_tasks.add_task(_deliver_reset_email)
+            return generic_reply
 
         try:
             delivery_info = await send_password_reset_email(
@@ -894,12 +985,11 @@ def create_app(
                 detail=f"Could not send verification email: {safe_err}",
             ) from exc
 
-        return {
-            "status": "ok",
-            "message": "6-digit code sent to your email",
-            "delivery": delivery_info["delivery"],
-            "dev_notice": delivery_info.get("dev_notice"),
-        }
+        reply = dict(generic_reply)
+        if delivery_info.get("dev_notice"):
+            reply["delivery"] = delivery_info["delivery"]
+            reply["dev_notice"] = delivery_info["dev_notice"]
+        return reply
 
     @app.post("/auth/reset-password")
     @limiter.limit(cfg.rate_limit_auth)
@@ -1282,6 +1372,7 @@ def create_app(
         if not clean_subject:
             raise HTTPException(status_code=400, detail="Subject must not be empty.")
 
+        clean_subject = app.state.store.canonical_subject_name(user.user_id, clean_subject)
         original_name = Path(file.filename or "document.pdf").name
         ext = Path(original_name).suffix.lower()
         if ext not in SUPPORTED_EXTENSIONS:
@@ -1307,9 +1398,82 @@ def create_app(
         if ext == ".pdf" and not raw_bytes.lstrip().startswith(b"%PDF-"):
             raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
 
+        # Duplicate detection: the same file re-uploaded into the same subject reuses the
+        # existing document instead of re-embedding it and creating duplicate citations.
+        content_hash = hashlib.sha256(raw_bytes).hexdigest()
+        dup_store: SQLiteStore = app.state.store
+        duplicate = dup_store.find_duplicate_document(
+            user_id=user.user_id, subject=clean_subject, content_hash=content_hash
+        )
+        if duplicate is not None:
+            dup_parents = dup_store.list_parent_chunks(doc_id=duplicate.doc_id, user_id=user.user_id)
+            dup_children = dup_store.list_child_chunks(doc_id=duplicate.doc_id, user_id=user.user_id)
+            dup_result = {
+                "doc_id": duplicate.doc_id,
+                "file_name": duplicate.file_name,
+                "subject": duplicate.subject,
+                "page_count": duplicate.page_count,
+                "parent_chunks_count": len(dup_parents),
+                "child_chunks_count": len(dup_children),
+                "scanned_pages": list(duplicate.scanned_pages),
+                "ocr_pages": list(duplicate.ocr_pages),
+                "warnings": list(duplicate.warnings)
+                + ["This file was already uploaded to this subject; reusing the existing copy."],
+                "ready_for_chat": True,
+                "indexed_vectors": bool(duplicate.indexed_vectors),
+                "status": "duplicate",
+            }
+            if background or bool(async_query):
+                dup_job_id = str(uuid.uuid4())
+                dup_job = {
+                    "job_id": dup_job_id,
+                    "doc_id": duplicate.doc_id,
+                    "user_id": user.user_id,
+                    "file_name": duplicate.file_name,
+                    "subject": duplicate.subject,
+                    "status": "completed",
+                    "stage": "Already uploaded — reusing existing document.",
+                    "progress": 100,
+                    "ready_for_chat": True,
+                    "indexed_vectors": bool(duplicate.indexed_vectors),
+                    "result": dup_result,
+                    "error": None,
+                }
+                app.state.upload_jobs[dup_job_id] = dup_job
+                return JSONResponse(
+                    status_code=202,
+                    content={k: v for k, v in dup_job.items() if k != "user_id"},
+                )
+            return dup_result
+
+        inflight_doc_id = dup_store.find_inflight_upload(
+            user_id=user.user_id, subject=clean_subject, content_hash=content_hash
+        )
+        if inflight_doc_id:
+            running = next(
+                (
+                    j
+                    for j in app.state.upload_jobs.values()
+                    if j.get("doc_id") == inflight_doc_id and j.get("user_id") == user.user_id
+                ),
+                None,
+            )
+            if running is not None and (background or bool(async_query)):
+                return JSONResponse(
+                    status_code=202,
+                    content={k: v for k, v in running.items() if k != "user_id"},
+                )
+            raise HTTPException(
+                status_code=409,
+                detail="This file is already being uploaded and processed. Please wait a moment.",
+            )
+
         doc_id = str(uuid.uuid4())
         stored_path = app.state.settings.resolved_pdf_storage_dir / f"{doc_id}{ext}"
         stored_path.write_bytes(raw_bytes)
+        dup_store.register_upload_hash(
+            user_id=user.user_id, subject=clean_subject, content_hash=content_hash, doc_id=doc_id
+        )
 
         use_background = background or bool(async_query)
         if use_background:
@@ -1498,6 +1662,7 @@ def create_app(
         if not clean:
             raise HTTPException(status_code=400, detail="Subject name is required.")
         store: SQLiteStore = app.state.store
+        clean = store.canonical_subject_name(user.user_id, clean)
         store.upsert_subject(
             user_id=user.user_id,
             name=clean,
@@ -1684,7 +1849,7 @@ def create_app(
             DocumentPageItem(
                 page_number=page_num,
                 heading=data["heading"],
-                content="\n\n".join(data["parts"]),
+                content="\n\n".join(_strip_index_header(part) for part in data["parts"]),
             )
             for page_num, data in sorted(by_page.items())
         ]
@@ -1928,15 +2093,47 @@ def create_app(
         user: AuthUser = Depends(get_current_user),
     ) -> ShareResponse:
         store: SQLiteStore = app.state.store
-        share_id = uuid.uuid4().hex[:12]
+        if len(json.dumps(payload.messages, default=str)) > MAX_SHARE_BYTES:
+            raise HTTPException(status_code=413, detail="Shared conversation is too large.")
+        store.purge_expired_shares(user.user_id)
+        if store.count_shares(user.user_id) >= MAX_SHARES_PER_USER:
+            raise HTTPException(
+                status_code=429,
+                detail="Share limit reached. Delete an old share link first.",
+            )
+        share_id = secrets.token_urlsafe(16)
+        expires_at = (
+            (datetime.now(timezone.utc) + timedelta(days=payload.expires_in_days)).isoformat()
+            if payload.expires_in_days
+            else None
+        )
         saved = store.save_share(
             share_id=share_id,
             title=payload.title.strip(),
             subject=payload.subject,
             messages=payload.messages,
             user_id=user.user_id,
+            expires_at=expires_at,
         )
         return ShareResponse(**saved)
+
+    @app.get("/shares", response_model=List[ShareSummary])
+    async def list_my_shares(
+        user: AuthUser = Depends(get_current_user),
+    ) -> List[ShareSummary]:
+        store: SQLiteStore = app.state.store
+        store.purge_expired_shares(user.user_id)
+        return [ShareSummary(**row) for row in store.list_share_summaries(user.user_id)]
+
+    @app.delete("/shares/{share_id}")
+    async def delete_share(
+        share_id: str,
+        user: AuthUser = Depends(get_current_user),
+    ) -> Dict[str, str]:
+        store: SQLiteStore = app.state.store
+        if not store.delete_share(share_id, user.user_id):
+            raise HTTPException(status_code=404, detail="Shared conversation not found.")
+        return {"status": "deleted", "share_id": share_id}
 
     @app.get("/shares/{share_id}", response_model=ShareResponse)
     async def get_share(share_id: str) -> ShareResponse:
@@ -1944,6 +2141,9 @@ def create_app(
         saved = store.get_share(share_id)
         if saved is None:
             raise HTTPException(status_code=404, detail="Shared conversation not found.")
+        expires_at = saved.get("expires_at")
+        if expires_at and datetime.fromisoformat(expires_at) < datetime.now(timezone.utc):
+            raise HTTPException(status_code=410, detail="This shared link has expired.")
         return ShareResponse(**saved)
 
     @app.post("/flashcards", response_model=FlashcardsResponse)
@@ -1957,6 +2157,14 @@ def create_app(
         reranker: CrossEncoderReranker = app.state.reranker
         router: LLMRouter = app.state.llm_router
         cfg_state: Settings = app.state.settings
+
+        requested_subject = (payload.subject or "").strip()
+        if requested_subject and requested_subject.lower() != "all":
+            if not store.subject_exists(user.user_id, requested_subject):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Subject '{requested_subject}' was not found.",
+                )
 
         result = await generate_flashcards_and_links(
             sqlite_store=store,
@@ -1973,14 +2181,16 @@ def create_app(
             fast_full_doc_max_chars=cfg_state.fast_full_doc_max_chars,
             user_id=user.user_id,
         )
-        store.log_study_activity(
-            user_id=user.user_id,
-            activity_type="flashcard_generate",
-            subject=payload.subject or "all",
-            topic=(payload.topic or "")[:100],
-            score=None,
-            metadata={"cards_count": len(result.get("cards", []))},
-        )
+        if result.get("cards"):
+            # Only count generations that produced cards against the daily quota/stats.
+            store.log_study_activity(
+                user_id=user.user_id,
+                activity_type="flashcard_generate",
+                subject=payload.subject or "all",
+                topic=(payload.topic or "")[:100],
+                score=None,
+                metadata={"cards_count": len(result.get("cards", []))},
+            )
         return FlashcardsResponse(**result)
 
     @app.get("/flashcards/decks")
@@ -2060,7 +2270,9 @@ def create_app(
                 provider=payload.provider,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=404, detail=str(exc.args[0]) if exc.args else "Quiz session not found."
+            ) from exc
 
     @app.post("/study-activity")
     async def record_study_activity(
@@ -2068,6 +2280,13 @@ def create_app(
         user: AuthUser = Depends(get_current_user),
     ) -> Dict[str, Any]:
         store: SQLiteStore = app.state.store
+        if payload.activity_type == "quiz":
+            # Quiz scores are recorded server-side by /quiz/grade; accepting them from
+            # the client let anyone forge dashboard statistics.
+            raise HTTPException(
+                status_code=400,
+                detail="Quiz activity is recorded automatically when a quiz is graded.",
+            )
         return store.log_study_activity(
             user_id=user.user_id,
             activity_type=payload.activity_type,
@@ -2131,13 +2350,18 @@ def create_app(
         user: AuthUser = Depends(get_current_user),
     ) -> Dict[str, Any]:
         store: SQLiteStore = app.state.store
+        # Only the user's own documents can be cited; file name and subject come from the
+        # stored document rather than the client, so a saved citation can't be spoofed.
+        doc = store.get_document(payload.doc_id, user_id=user.user_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
         cid = (payload.id or "").strip() or str(uuid.uuid4())
         return store.upsert_saved_citation(
             user_id=user.user_id,
             citation_id=cid,
-            doc_id=payload.doc_id,
-            file_name=payload.file_name,
-            subject=payload.subject,
+            doc_id=doc.doc_id,
+            file_name=doc.file_name,
+            subject=doc.subject,
             page_number=payload.page_number,
             page_numbers=payload.page_numbers,
             section_heading=payload.section_heading,
@@ -2145,8 +2369,8 @@ def create_app(
             child_id=payload.child_id,
             source_id=payload.source_id,
             rerank_score=payload.rerank_score,
-            snippet=payload.snippet,
-            query=payload.query,
+            snippet=(payload.snippet or "")[:2000],
+            query=(payload.query or "")[:500],
             saved_at=payload.saved_at,
         )
 
